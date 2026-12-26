@@ -355,7 +355,7 @@ impl Ime {
 			Event::DestroyNotify(e) => self.destroyed(x, e.window, &mut actions),
 			_ => false,
 		};
-		self.run(shared, actions);
+		self.run(x, shared, actions);
 		consumed
 	}
 
@@ -392,9 +392,7 @@ impl Ime {
 		self.reconcile(x, &mut state);
 	}
 
-	/// Sends a key event of `window`'s focused input context to the server;
-	/// `false` (the caller handles the key) without one, or for keys the
-	/// server does not take.
+	/// Converts an XI2 key to the core event XIM expects.
 	pub fn filter_key(
 		&self,
 		x: &Conn,
@@ -402,6 +400,53 @@ impl Ime {
 		e: &xinput::KeyPressEvent,
 		down: bool,
 		repeat: bool,
+	) -> bool {
+		self.forward_key(x, shared, e.event, down, repeat, || xproto::KeyPressEvent {
+			response_type: if down {
+				xproto::KEY_PRESS_EVENT
+			} else {
+				xproto::KEY_RELEASE_EVENT
+			},
+			detail:        e.detail as u8,
+			sequence:      0,
+			time:          e.time,
+			root:          e.root,
+			event:         e.event,
+			child:         x11rb::NONE,
+			root_x:        (e.root_x >> 16) as i16,
+			root_y:        (e.root_y >> 16) as i16,
+			event_x:       (e.event_x >> 16) as i16,
+			event_y:       (e.event_y >> 16) as i16,
+			state:         KeyButMask::from(core_state(
+				e.mods.effective,
+				u32::from(e.group.effective),
+			)),
+			same_screen:   true,
+		})
+	}
+
+	/// Forwards a native core key without translating its event fields.
+	pub fn filter_core_key(
+		&self,
+		x: &Conn,
+		shared: &Shared,
+		e: &xproto::KeyPressEvent,
+		down: bool,
+		repeat: bool,
+	) -> bool {
+		self.forward_key(x, shared, e.event, down, repeat, || *e)
+	}
+
+	/// Sends a key to the focused input context. If it was not forwarded,
+	/// returns `false` so the caller can dispatch it directly.
+	fn forward_key(
+		&self,
+		x: &Conn,
+		shared: &Shared,
+		window: Window,
+		down: bool,
+		repeat: bool,
+		event: impl FnOnce() -> xproto::KeyPressEvent,
 	) -> bool {
 		if self.server.is_none() {
 			return false;
@@ -416,7 +461,7 @@ impl Ime {
 			let Some((id, sync)) = session
 				.contexts
 				.iter()
-				.find(|c| c.window == e.event && c.focused && c.forward & bit != 0)
+				.find(|c| c.window == window && c.focused && c.forward & bit != 0)
 				.and_then(|c| Some((c.id?, c.sync & bit != 0)))
 			else {
 				return false;
@@ -439,32 +484,14 @@ impl Ime {
 				state.absent = true;
 				false
 			} else {
+				let event = event();
 				let key = Sent {
-					window: e.event,
-					keycode: e.detail as u8,
+					window,
+					keycode: event.detail,
 					down,
 					repeat,
-					time: e.time,
-					state: core_state(e.mods.effective, u32::from(e.group.effective)),
-				};
-				let event = xproto::KeyPressEvent {
-					response_type: if down {
-						xproto::KEY_PRESS_EVENT
-					} else {
-						xproto::KEY_RELEASE_EVENT
-					},
-					detail:        key.keycode,
-					sequence:      0,
-					time:          e.time,
-					root:          e.root,
-					event:         e.event,
-					child:         x11rb::NONE,
-					root_x:        (e.root_x >> 16) as i16,
-					root_y:        (e.root_y >> 16) as i16,
-					event_x:       (e.event_x >> 16) as i16,
-					event_y:       (e.event_y >> 16) as i16,
-					state:         KeyButMask::from(key.state),
-					same_screen:   true,
+					time: event.time,
+					state: u16::from(event.state),
 				};
 				let wire: [u8; 32] = (&event).into();
 				let im = session.im;
@@ -479,7 +506,7 @@ impl Ime {
 				true
 			}
 		};
-		self.run(shared, stalled);
+		self.run(x, shared, stalled);
 		filtered
 	}
 
@@ -1088,10 +1115,10 @@ impl Ime {
 	}
 
 	/// Runs `actions` on the windows.
-	fn run(&self, shared: &Shared, actions: Vec<Action>) {
+	fn run(&self, x: &Conn, shared: &Shared, actions: Vec<Action>) {
 		for action in actions {
 			match action {
-				Action::Key(key) => self.replay(shared, key),
+				Action::Key(key) => self.replay(x, shared, key),
 				Action::Text { window, preedit, commit } => {
 					tracing::debug!(
 						window,
@@ -1112,13 +1139,17 @@ impl Ime {
 	/// Hands a key the server returned (or stalled on) to its window, with
 	/// the modifiers and layout it was pressed with: the keyboard's state
 	/// may have moved on while the server had it.
-	fn replay(&self, shared: &Shared, key: Sent) {
+	fn replay(&self, x: &Conn, shared: &Shared, key: Sent) {
 		let Some(win) = Conn::window_of(shared, key.window) else {
 			return;
 		};
 		let Some(code) = u32::from(key.keycode).checked_sub(8) else {
 			return;
 		};
+		if !x.input.uses_xi2() {
+			super::input::with_core_state(shared, key.state, || win.key(code, key.down, key.repeat));
+			return;
+		}
 		let latest = self.state.borrow().xkb.filter(|xkb| xkb.core != key.state);
 		let seat = &shared.seat;
 		let set = |mods: [u32; 3], groups: [u32; 3]| {

@@ -25,7 +25,7 @@ sha256sum -c "${bundle}.tar.gz.sha256" && \
     ./${bundle}/run.csh
 ```
 
-The bundle loads private libraries and uses Mesa Lavapipe for CPU rendering. It uses the host's glibc and X11 display; it does not install system libraries. This is an unofficial build and does not auto-update. Native Linux 3.10 has not been tested.
+The bundle loads private libraries and uses Mesa Lavapipe for CPU rendering. It uses the host's glibc and X11 display; it does not install system libraries. This is an unofficial build and does not auto-update. Native Linux 3.10 has not been tested. Only this `tools/centos7` package automatically falls back to traditional X11 input on an X11 server without XI2.2, such as current Exceed; other builds do not enable this fallback, and behavior on XI2.2 and newer servers is unchanged. Touch, fine scrolling and other XI features are limited, and Chinese input depends on XIM. This fallback has not been tested on real company hardware.
 
 ## Prior WSL run (Tern v1.0.4)
 

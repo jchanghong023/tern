@@ -12,8 +12,8 @@
 //! itself. Large flavors go out in `INCR` chunks paced by the requestor's
 //! property deletions, so a slow reader never stalls the loop.
 //!
-//! Drags out grab the master pointer (an `XInput` 2 grab, which takes over
-//! the press's implicit one; Escape cancels), show their image in an
+//! Drags out take over the press's implicit pointer grab (Escape cancels),
+//! show their image in an
 //! override-redirect window and speak XDND to the aware window
 //! under the pointer — this process's own windows included, which take the
 //! drop through the same path as other clients' drags.
@@ -943,28 +943,42 @@ impl Data {
 			AtomEnum::ATOM,
 			&actions,
 		);
-		// The press's implicit grab is an XInput 2 one, which only a grab of
-		// the same kind may take over (a core grab finds it taken).
-		let mask = XIEventMask::MOTION | XIEventMask::BUTTON_PRESS | XIEventMask::BUTTON_RELEASE;
-		let grab = x
-			.xcb
-			.xinput_xi_grab_device(
-				toplevel.window,
-				CURRENT_TIME,
-				NONE,
-				x.input.pointer(),
-				GrabMode::ASYNC,
-				GrabMode::ASYNC,
-				GrabOwner::NO_OWNER,
-				&[u32::from(mask)],
-			)
-			.ok()
-			.and_then(|cookie| cookie.reply().ok());
-		if grab
-			.as_ref()
-			.is_none_or(|grab| grab.status != GrabStatus::SUCCESS)
-		{
-			tracing::warn!(status = ?grab.map(|g| g.status), "cannot grab the pointer for a drag");
+		// Only a grab of the same kind can take over the press's implicit
+		// grab (a core grab finds an XInput grab taken).
+		let status = if x.input.uses_xi2() {
+			let mask = XIEventMask::MOTION | XIEventMask::BUTTON_PRESS | XIEventMask::BUTTON_RELEASE;
+			x.xcb
+				.xinput_xi_grab_device(
+					toplevel.window,
+					CURRENT_TIME,
+					NONE,
+					x.input.pointer(),
+					GrabMode::ASYNC,
+					GrabMode::ASYNC,
+					GrabOwner::NO_OWNER,
+					&[u32::from(mask)],
+				)
+				.ok()
+				.and_then(|cookie| cookie.reply().ok())
+				.map(|grab| grab.status)
+		} else {
+			x.xcb
+				.grab_pointer(
+					false,
+					toplevel.window,
+					EventMask::POINTER_MOTION | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE,
+					GrabMode::ASYNC,
+					GrabMode::ASYNC,
+					NONE,
+					NONE,
+					CURRENT_TIME,
+				)
+				.ok()
+				.and_then(|cookie| cookie.reply().ok())
+				.map(|grab| grab.status)
+		};
+		if status != Some(GrabStatus::SUCCESS) {
+			tracing::warn!(?status, "cannot grab the pointer for a drag");
 			let _ = x.xcb.set_selection_owner(NONE, atoms.XdndSelection, time);
 			win.dispatch(AppEvent::DragEnded(None));
 			return;
@@ -1000,16 +1014,25 @@ impl Data {
 	/// to the window); whether `event` was taken.
 	fn flight_input(&self, x: &Conn, shared: &Rc<Shared>, event: &Event) -> bool {
 		let scale = x.scale.get();
-		match event {
-			Event::XinputMotion(e) => {
+		match (x.input.uses_xi2(), event) {
+			(true, Event::XinputMotion(e)) => {
 				self.drag_motion(x, shared, [whole(e.root_x), whole(e.root_y)], e.time);
 			},
-			Event::XinputButtonRelease(e) if DROP_BUTTONS.contains(&e.detail) => {
+			(true, Event::XinputButtonRelease(e)) if DROP_BUTTONS.contains(&e.detail) => {
 				let pos = DVec2 { x: fixed(e.event_x) / scale, y: fixed(e.event_y) / scale };
 				self.release(x, shared, pos, e.time);
 			},
-			Event::XinputKeyPress(e) if e.detail == ESCAPE => self.cancel(x, shared),
-			Event::XinputButtonPress(_) | Event::XinputButtonRelease(_) => {},
+			(true, Event::XinputKeyPress(e)) if e.detail == ESCAPE => self.cancel(x, shared),
+			(true, Event::XinputButtonPress(_) | Event::XinputButtonRelease(_)) => {},
+			(false, Event::MotionNotify(e)) => {
+				self.drag_motion(x, shared, [e.root_x, e.root_y], e.time);
+			},
+			(false, Event::ButtonRelease(e)) if DROP_BUTTONS.contains(&u32::from(e.detail)) => {
+				let pos = DVec2 { x: f64::from(e.event_x) / scale, y: f64::from(e.event_y) / scale };
+				self.release(x, shared, pos, e.time);
+			},
+			(false, Event::KeyPress(e)) if u32::from(e.detail) == ESCAPE => self.cancel(x, shared),
+			(false, Event::ButtonPress(_) | Event::ButtonRelease(_)) => {},
 			_ => return false,
 		}
 		true
@@ -1171,9 +1194,13 @@ impl Data {
 
 	/// Lets the pointer go and hides the drag's image.
 	fn land(&self, x: &Conn) {
-		let _ = x
-			.xcb
-			.xinput_xi_ungrab_device(CURRENT_TIME, x.input.pointer());
+		if x.input.uses_xi2() {
+			let _ = x
+				.xcb
+				.xinput_xi_ungrab_device(CURRENT_TIME, x.input.pointer());
+		} else {
+			let _ = x.xcb.ungrab_pointer(CURRENT_TIME);
+		}
 		let icon = self
 			.flight
 			.borrow_mut()

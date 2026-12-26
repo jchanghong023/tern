@@ -20,12 +20,18 @@
 //! `_XKB_RULES_NAMES`. The global input monitor listens to the master
 //! devices' raw key presses and button presses on the root window, which
 //! arrive whichever client has the focus or the pointer.
+//!
+//! The CentOS 7 package can fall back to core X11 when the server lacks
+//! `XInput` 2.2: keys still use XKB and XIM; the pointer has discrete wheel
+//! buttons but no touch, gestures, or raw global events.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use x11rb::{
+	connection::RequestConnection as _,
+	errors::{ConnectionError, ReplyError},
 	protocol::{
-		Event,
+		ErrorKind, Event,
 		xinput::{
 			self, ChangeReason, ConnectionExt as _, Device, DeviceClassData, DeviceType, Fp3232,
 			GesturePinchEventFlags, GestureSwipeEventFlags, KeyEventFlags, NotifyMode,
@@ -62,6 +68,8 @@ const GLOBAL_NOTCH: f64 = 40.0;
 /// event 26.
 const GESTURES: [u32; 2] = [0b1_1111 << 27, 1];
 
+const CENTOS7_CORE: bool = option_env!("TERN_CENTOS7_X11_CORE").is_some();
+
 /// A scroll valuator of a device.
 #[derive(Clone, Copy, Debug)]
 struct ScrollAxis {
@@ -84,11 +92,11 @@ struct Scroller {
 	touchpad: bool,
 }
 
-/// `XInput` 2 and the keyboard's state.
+/// The server's input protocol and device state.
 pub struct Input {
-	/// The `XInput` version the server speaks.
-	version: (u16, u16),
-	/// The master pointer.
+	/// The negotiated `XInput` version, or `None` for core input.
+	version: Option<(u16, u16)>,
+	/// The master pointer's device id, used only with `XInput`.
 	pointer: u16,
 	/// Pointer devices' scroll valuators, by device id.
 	devices: RefCell<HashMap<u16, Scroller>>,
@@ -99,25 +107,20 @@ impl Input {
 	/// XKB's state and keymap notifications on `root`.
 	///
 	/// # Errors
-	/// The server lacks `XInput` 2.2.
+	/// `XInput` negotiation failed and the server cannot use core fallback.
 	pub fn new(xcb: &XCBConnection, root: Window) -> Result<Self, String> {
-		let reply = xcb
-			.xinput_xi_query_version(2, 4)
-			.map_err(|err| format!("the X server lacks XInput 2: {err}"))?
-			.reply()
-			.map_err(|err| format!("the X server lacks XInput 2: {err}"))?;
-		let version = (reply.major_version, reply.minor_version);
-		if version < (2, 2) {
-			return Err(format!(
-				"the X server speaks XInput {}.{}; the host needs 2.2",
-				version.0, version.1
-			));
-		}
-		let pointer = master_pointer(xcb);
-		let _ = xcb.xinput_xi_select_events(root, &[xinput::EventMask {
-			deviceid: Device::ALL.into(),
-			mask:     vec![XIEventMask::HIERARCHY | XIEventMask::DEVICE_CHANGED],
-		}]);
+		let version = xi2_version(xcb)?;
+		let pointer = if version.is_some() {
+			let pointer = master_pointer(xcb);
+			let _ = xcb.xinput_xi_select_events(root, &[xinput::EventMask {
+				deviceid: Device::ALL.into(),
+				mask:     vec![XIEventMask::HIERARCHY | XIEventMask::DEVICE_CHANGED],
+			}]);
+			pointer
+		} else {
+			tracing::info!("XInput 2.2 unavailable; using core X11 input");
+			0
+		};
 		if xcb.xkb_use_extension(1, 0).is_ok() {
 			let events = xkb::EventType::NEW_KEYBOARD_NOTIFY
 				| xkb::EventType::MAP_NOTIFY
@@ -132,12 +135,19 @@ impl Input {
 			);
 		}
 		let input = Self { version, pointer, devices: RefCell::new(HashMap::new()) };
-		input.scan(xcb);
+		if input.uses_xi2() {
+			input.scan(xcb);
+		}
 		Ok(input)
 	}
 
-	/// The `XInput` version the server speaks.
-	pub const fn version(&self) -> (u16, u16) {
+	/// Whether this connection uses `XInput` 2 rather than core input.
+	pub const fn uses_xi2(&self) -> bool {
+		self.version.is_some()
+	}
+
+	/// The negotiated `XInput` version, if used.
+	pub const fn version(&self) -> Option<(u16, u16)> {
 		self.version
 	}
 
@@ -149,6 +159,9 @@ impl Input {
 	/// Asks for `window`'s pointer, key, touch and (`XInput` 2.4) gesture
 	/// events from the master devices.
 	pub fn select(&self, xcb: &XCBConnection, window: Window) {
+		let Some(version) = self.version else {
+			return;
+		};
 		let base = XIEventMask::BUTTON_PRESS
 			| XIEventMask::BUTTON_RELEASE
 			| XIEventMask::MOTION
@@ -159,7 +172,7 @@ impl Input {
 			| XIEventMask::TOUCH_BEGIN
 			| XIEventMask::TOUCH_UPDATE
 			| XIEventMask::TOUCH_END;
-		let mask = if self.version >= (2, 4) {
+		let mask = if version >= (2, 4) {
 			vec![base | XIEventMask::from(GESTURES[0]), XIEventMask::from(GESTURES[1])]
 		} else {
 			vec![base]
@@ -241,6 +254,45 @@ impl Input {
 				refresh_values(device, &info.classes);
 			}
 		}
+	}
+}
+
+/// Core input is only for the compatibility package, and only when the
+/// extension is absent, too old, or explicitly rejects `XIQueryVersion`.
+fn xi2_version(xcb: &XCBConnection) -> Result<Option<(u16, u16)>, String> {
+	let Some(extension) = xcb
+		.extension_information(xinput::X11_EXTENSION_NAME)
+		.map_err(|err| format!("the X server lacks XInput 2: {err}"))?
+	else {
+		return if CENTOS7_CORE {
+			Ok(None)
+		} else {
+			Err(format!("the X server lacks XInput 2: {}", ConnectionError::UnsupportedExtension))
+		};
+	};
+	let reply = match xcb
+		.xinput_xi_query_version(2, 4)
+		.map_err(|err| format!("the X server lacks XInput 2: {err}"))?
+		.reply()
+	{
+		Ok(reply) => reply,
+		Err(ReplyError::X11Error(err))
+			if CENTOS7_CORE
+				&& err.error_kind == ErrorKind::Request
+				&& err.major_opcode == extension.major_opcode
+				&& err.minor_opcode == u16::from(xinput::XI_QUERY_VERSION_REQUEST) =>
+		{
+			return Ok(None);
+		},
+		Err(err) => return Err(format!("the X server lacks XInput 2: {err}")),
+	};
+	let version = (reply.major_version, reply.minor_version);
+	if version >= (2, 2) {
+		Ok(Some(version))
+	} else if CENTOS7_CORE {
+		Ok(None)
+	} else {
+		Err(format!("the X server speaks XInput {}.{}; the host needs 2.2", version.0, version.1))
 	}
 }
 
@@ -340,18 +392,22 @@ const fn evdev_button(button: u32) -> Option<u32> {
 	}
 }
 
-/// The scroll of a raw press of wheel button `button` (4 up, 5 down, 6
-/// left, 7 right), in points with the DOM sign; `None` for other buttons.
+/// The notches of wheel button `button` with the DOM sign.
+const fn wheel_notches(button: u32) -> Option<(f64, f64)> {
+	match button {
+		4 => Some((0.0, -1.0)),
+		5 => Some((0.0, 1.0)),
+		6 => Some((-1.0, 0.0)),
+		7 => Some((1.0, 0.0)),
+		_ => None,
+	}
+}
+
+/// The scroll of a raw wheel press, in points with the DOM sign.
 #[cfg(feature = "global-input")]
-const fn global_scroll(button: u32) -> Option<GlobalInput> {
-	let (dx, dy) = match button {
-		4 => (0.0, -GLOBAL_NOTCH),
-		5 => (0.0, GLOBAL_NOTCH),
-		6 => (-GLOBAL_NOTCH, 0.0),
-		7 => (GLOBAL_NOTCH, 0.0),
-		_ => return None,
-	};
-	Some(GlobalInput::Scroll { dx, dy })
+fn global_scroll(button: u32) -> Option<GlobalInput> {
+	let (dx, dy) = wheel_notches(button)?;
+	Some(GlobalInput::Scroll { dx: dx * GLOBAL_NOTCH, dy: dy * GLOBAL_NOTCH })
 }
 
 /// Starts (`on`) or stops delivering the master devices' raw key and
@@ -393,8 +449,65 @@ fn target(x: &Conn, shared: &Shared, window: Window, ex: i32, ey: i32) -> Option
 	Some((win, DVec2::new(fixed16(ex), fixed16(ey)) / scale))
 }
 
+/// The target and position of a core pointer event, in window points.
+fn core_target(
+	x: &Conn,
+	shared: &Shared,
+	window: Window,
+	ex: i16,
+	ey: i16,
+) -> Option<(Rc<Win>, DVec2)> {
+	let win = Conn::window_of(shared, window)?;
+	Some((win, DVec2::new(f64::from(ex), f64::from(ey)) / x.scale.get()))
+}
+
+fn button(win: &Win, pos: DVec2, detail: u32, pressed: bool, time: u32, discrete_wheel: bool) {
+	win.shared.seat.pointer_pos.set(pos);
+	if let Some(code) = evdev_button(detail) {
+		win.webviews.button_at(win, pos, code, pressed);
+	} else if pressed
+		&& discrete_wheel
+		&& let Some((dx, dy)) = wheel_notches(detail)
+	{
+		scroll(win, wheel(dx, dy, time));
+	}
+}
+
+fn enter(x: &Conn, win: &Win, pos: DVec2, ungrab: bool, inferior: bool) {
+	let seat = &win.shared.seat;
+	let held = seat.buttons.get() != 0 || win.webviews.pressed();
+	if held && !ungrab {
+		return;
+	}
+	// Back from a child window: the pointer never left the toplevel.
+	let entered = !inferior;
+	if entered && x.input.uses_xi2() {
+		x.input.reset(x.xcb);
+	}
+	seat.pointer_focus.set(Some(win.id));
+	win.webviews.pointer_at(win, pos, entered);
+}
+
+fn leave(win: &Win, ungrab: bool, inferior: bool) {
+	let seat = &win.shared.seat;
+	// The implicit grab retains focus until the held button is released.
+	let held = seat.buttons.get() != 0 || win.webviews.pressed();
+	if (held && !ungrab) || inferior {
+		return;
+	}
+	if seat.pointer_focus.get() == Some(win.id) {
+		seat.pointer_focus.set(None);
+	}
+	seat.buttons.set(0);
+	if win.webviews.pointing() {
+		win.webviews.pointer_leave(win);
+	} else {
+		win.pointer_leave();
+	}
+}
+
 /// Handles an input event (or one the host does not use).
-pub fn handle(x: &Conn, shared: &Rc<Shared>, event: Event) {
+pub fn handle(x: &Conn, shared: &Rc<Shared>, event: Event, core_repeat: bool) {
 	let seat = &shared.seat;
 	match event {
 		Event::XinputKeyPress(e) | Event::XinputKeyRelease(e) => {
@@ -412,8 +525,43 @@ pub fn handle(x: &Conn, shared: &Rc<Shared>, event: Event) {
 		// The keyboard's own keys reach a window taking `XInput` keys as
 		// `XInput` events; core key events count only when another client
 		// sent them.
-		Event::KeyPress(e) | Event::KeyRelease(e) if e.response_type & 0x80 != 0 => {
-			sent_key(shared, &e);
+		Event::KeyPress(e) | Event::KeyRelease(e) if sent(&e) => sent_key(shared, &e),
+		Event::KeyPress(e) | Event::KeyRelease(e) if !x.input.uses_xi2() => {
+			core_key(x, shared, &e, core_repeat);
+		},
+		Event::ButtonPress(e) | Event::ButtonRelease(e) if !x.input.uses_xi2() => {
+			let pressed = e.response_type & 0x7f == xproto::BUTTON_PRESS_EVENT;
+			if pressed {
+				x.time.set(e.time);
+			}
+			if let Some((win, pos)) = core_target(x, shared, e.event, e.event_x, e.event_y) {
+				with_core_state(shared, e.state.into(), || {
+					button(&win, pos, u32::from(e.detail), pressed, e.time, true);
+				});
+			}
+		},
+		Event::MotionNotify(e) if !x.input.uses_xi2() => {
+			if let Some((win, pos)) = core_target(x, shared, e.event, e.event_x, e.event_y) {
+				with_core_state(shared, e.state.into(), || win.webviews.pointer_at(&win, pos, false));
+			}
+		},
+		Event::EnterNotify(e) if !x.input.uses_xi2() => {
+			if let Some((win, pos)) = core_target(x, shared, e.event, e.event_x, e.event_y) {
+				with_core_state(shared, e.state.into(), || {
+					enter(
+						x,
+						&win,
+						pos,
+						e.mode == xproto::NotifyMode::UNGRAB,
+						e.detail == NotifyDetail::INFERIOR,
+					);
+				});
+			}
+		},
+		Event::LeaveNotify(e) if !x.input.uses_xi2() => {
+			if let Some(win) = Conn::window_of(shared, e.event) {
+				leave(&win, e.mode == xproto::NotifyMode::UNGRAB, e.detail == NotifyDetail::INFERIOR);
+			}
 		},
 		Event::XinputButtonPress(e) | Event::XinputButtonRelease(e) => {
 			let pressed = e.event_type == xinput::BUTTON_PRESS_EVENT;
@@ -423,26 +571,9 @@ pub fn handle(x: &Conn, shared: &Rc<Shared>, event: Event) {
 			let Some((win, pos)) = target(x, shared, e.event, e.event_x, e.event_y) else {
 				return;
 			};
-			seat.pointer_pos.set(pos);
-			match evdev_button(e.detail) {
-				Some(code) => win.webviews.button_at(&win, pos, code, pressed),
-				// Buttons 4–7 are the wheel of devices without scroll
-				// valuators; the others' come emulated and are skipped.
-				None
-					if pressed
-						&& (4..=7).contains(&e.detail)
-						&& !e.flags.contains(PointerEventFlags::POINTER_EMULATED) =>
-				{
-					let (dx, dy) = match e.detail {
-						4 => (0.0, -1.0),
-						5 => (0.0, 1.0),
-						6 => (-1.0, 0.0),
-						_ => (1.0, 0.0),
-					};
-					scroll(&win, wheel(dx, dy, e.time));
-				},
-				None => {},
-			}
+			// Wheels with valuators already scroll through their motion events.
+			let discrete_wheel = !e.flags.contains(PointerEventFlags::POINTER_EMULATED);
+			button(&win, pos, e.detail, pressed, e.time, discrete_wheel);
 		},
 		Event::XinputMotion(e) => {
 			let Some((win, pos)) = target(x, shared, e.event, e.event_x, e.event_y) else {
@@ -474,39 +605,19 @@ pub fn handle(x: &Conn, shared: &Rc<Shared>, event: Event) {
 			let Some((win, pos)) = target(x, shared, e.event, e.event_x, e.event_y) else {
 				return;
 			};
-			let held = seat.buttons.get() != 0 || win.webviews.pressed();
-			if held && e.mode != NotifyMode::UNGRAB {
-				return;
-			}
-			// Back from a child window (a page's, where SHAPE does not let
-			// input through): the pointer never left.
-			let entered = e.detail != xinput::NotifyDetail::INFERIOR;
-			if entered {
-				x.input.reset(x.xcb);
-			}
-			seat.pointer_focus.set(Some(win.id));
-			win.webviews.pointer_at(&win, pos, entered);
+			enter(
+				x,
+				&win,
+				pos,
+				e.mode == NotifyMode::UNGRAB,
+				e.detail == xinput::NotifyDetail::INFERIOR,
+			);
 		},
 		Event::XinputLeave(e) => {
 			let Some(win) = Conn::window_of(shared, e.event) else {
 				return;
 			};
-			// The implicit grab of a held button keeps the pointer's events
-			// coming: the leave that counts follows its release. Into a
-			// child window, the pointer stays in the window.
-			let held = seat.buttons.get() != 0 || win.webviews.pressed();
-			if (held && e.mode != NotifyMode::UNGRAB) || e.detail == xinput::NotifyDetail::INFERIOR {
-				return;
-			}
-			if seat.pointer_focus.get() == Some(win.id) {
-				seat.pointer_focus.set(None);
-			}
-			seat.buttons.set(0);
-			if win.webviews.pointing() {
-				win.webviews.pointer_leave(&win);
-			} else {
-				win.pointer_leave();
-			}
+			leave(&win, e.mode == NotifyMode::UNGRAB, e.detail == xinput::NotifyDetail::INFERIOR);
 		},
 		Event::XinputTouchBegin(e) => {
 			x.time.set(e.time);
@@ -622,8 +733,8 @@ pub fn handle(x: &Conn, shared: &Rc<Shared>, event: Event) {
 				shared.global_input(input);
 			}
 		},
-		Event::XinputHierarchy(_) => x.input.scan(x.xcb),
-		Event::XinputDeviceChanged(e) => {
+		Event::XinputHierarchy(_) if x.input.uses_xi2() => x.input.scan(x.xcb),
+		Event::XinputDeviceChanged(e) if x.input.uses_xi2() => {
 			if e.reason == ChangeReason::SLAVE_SWITCH
 				&& let Some(device) = x.input.devices.borrow_mut().get_mut(&e.sourceid)
 			{
@@ -650,7 +761,59 @@ pub fn handle(x: &Conn, shared: &Rc<Shared>, event: Event) {
 			tracing::debug!("keyboard mapping changed");
 			*seat.xkb.borrow_mut() = Some(keyboard(x));
 		},
+		Event::MappingNotify(e)
+			if !x.input.uses_xi2()
+				&& matches!(e.request, xproto::Mapping::MODIFIER | xproto::Mapping::KEYBOARD) =>
+		{
+			*seat.xkb.borrow_mut() = Some(keyboard(x));
+		},
 		_ => {},
+	}
+}
+
+const fn sent(e: &xproto::KeyPressEvent) -> bool {
+	e.response_type & 0x80 != 0
+}
+
+/// Core autorepeat comes as an adjacent release and press of the same key
+/// with the same server time. A client-sent press is never such a repeat.
+const fn repeats(release: &xproto::KeyReleaseEvent, press: &xproto::KeyPressEvent) -> bool {
+	!sent(press)
+		&& release.detail == press.detail
+		&& release.time == press.time
+		&& release.event == press.event
+}
+
+/// Folds a core repeat before dispatch, so drag and drop and XIM still
+/// receive the resulting press through their normal event path.
+pub(super) fn core_repeat(
+	x: &Conn,
+	release: &xproto::KeyReleaseEvent,
+) -> Option<xproto::KeyPressEvent> {
+	if sent(release) {
+		return None;
+	}
+	let next = x.next_event()?;
+	if let Event::KeyPress(press) = &next
+		&& repeats(release, press)
+	{
+		return Some(*press);
+	}
+	x.backlog.borrow_mut().push_front(next);
+	None
+}
+
+fn core_key(x: &Conn, shared: &Shared, e: &xproto::KeyPressEvent, repeat: bool) {
+	let down = e.response_type == xproto::KEY_PRESS_EVENT;
+	x.time.set(e.time);
+	let Some(win) = Conn::window_of(shared, e.event) else {
+		return;
+	};
+	let Some(code) = u32::from(e.detail).checked_sub(8) else {
+		return;
+	};
+	if !x.ime.filter_core_key(x, shared, e, down, repeat) {
+		with_core_state(shared, e.state.into(), || win.key(code, down, repeat));
 	}
 }
 
@@ -668,20 +831,28 @@ fn sent_key(shared: &Shared, e: &xproto::KeyPressEvent) {
 		return;
 	};
 	let down = e.response_type & 0x7f == xproto::KEY_PRESS_EVENT;
-	let (mods, group) = super::ime::core_split(u16::from(e.state));
+	with_core_state(shared, e.state.into(), || win.key(code, down, false));
+}
+
+/// Dispatches with a core event's effective modifiers and layout without
+/// changing the last keyboard state reported by XKB.
+pub(super) fn with_core_state(shared: &Shared, state: u16, dispatch: impl FnOnce()) {
+	let seat = &shared.seat;
+	let (mods, group) = super::ime::core_split(state);
 	let set = |mods: [u32; 3], groups: [u32; 3]| {
 		if let Some(xkb) = seat.xkb.borrow().as_ref() {
 			xkb.set_modifiers(mods, groups);
 			seat.held.set(xkb.held());
 		}
 	};
-	let Some((latest_mods, latest_groups)) = seat.xkb.borrow().as_ref().map(Keyboard::modifiers)
-	else {
-		return;
-	};
-	set([mods, 0, 0], [group, 0, 0]);
-	win.key(code, down, false);
-	set(latest_mods, latest_groups);
+	let latest = seat.xkb.borrow().as_ref().map(Keyboard::modifiers);
+	if let Some((latest_mods, latest_groups)) = latest {
+		set([mods, 0, 0], [group, 0, 0]);
+		dispatch();
+		set(latest_mods, latest_groups);
+	} else {
+		dispatch();
+	}
 }
 
 /// Keyboard focus came to (`focused`) or left `window`; the focus moving
@@ -735,6 +906,26 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn only_the_matching_real_press_replaces_a_release_with_repeat() {
+		let release = xproto::KeyReleaseEvent {
+			response_type: xproto::KEY_RELEASE_EVENT,
+			detail: 38,
+			time: 100,
+			event: 42,
+			..Default::default()
+		};
+		let press = xproto::KeyPressEvent { response_type: xproto::KEY_PRESS_EVENT, ..release };
+		assert!(repeats(&release, &press));
+		assert!(!repeats(&release, &xproto::KeyPressEvent { time: 101, ..press }));
+		assert!(!repeats(&release, &xproto::KeyPressEvent { detail: 39, ..press }));
+		assert!(!repeats(&release, &xproto::KeyPressEvent { event: 43, ..press }));
+		assert!(!repeats(&release, &xproto::KeyPressEvent {
+			response_type: xproto::KEY_PRESS_EVENT | 0x80,
+			..press
+		}));
+	}
+
+	#[test]
 	fn valuator_values_follow_their_mask_bits() {
 		let one = Fp3232 { integral: 1, frac: 0 };
 		let half = Fp3232 { integral: 2, frac: 1 << 31 };
@@ -764,7 +955,8 @@ mod tests {
 
 	#[test]
 	fn scroll_deltas_count_from_the_last_value_in_notches() {
-		let input = Input { version: (2, 4), pointer: 2, devices: RefCell::new(HashMap::new()) };
+		let input =
+			Input { version: Some((2, 4)), pointer: 2, devices: RefCell::new(HashMap::new()) };
 		input.devices.borrow_mut().insert(7, Scroller {
 			axes:     vec![
 				ScrollAxis { number: 2, horizontal: false, increment: 15.0, last: None },

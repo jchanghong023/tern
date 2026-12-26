@@ -179,20 +179,26 @@ impl Toplevel {
 		} else {
 			pixel(options.background)
 		};
-		// Core key events: what other clients send with `XSendEvent` (the
-		// keyboard's own keys come as `XInput` 2 events).
+		// Keep core keys for `XSendEvent` even with XInput. Only select
+		// core pointer events when they are the input backend.
+		let mut events = EventMask::EXPOSURE
+			| EventMask::STRUCTURE_NOTIFY
+			| EventMask::VISIBILITY_CHANGE
+			| EventMask::PROPERTY_CHANGE
+			| EventMask::FOCUS_CHANGE
+			| EventMask::KEY_PRESS
+			| EventMask::KEY_RELEASE;
+		if !x.input.uses_xi2() {
+			events |= EventMask::BUTTON_PRESS
+				| EventMask::BUTTON_RELEASE
+				| EventMask::POINTER_MOTION
+				| EventMask::ENTER_WINDOW
+				| EventMask::LEAVE_WINDOW;
+		}
 		let mut aux = CreateWindowAux::new()
 			.background_pixel(background)
 			.border_pixel(0)
-			.event_mask(
-				EventMask::EXPOSURE
-					| EventMask::STRUCTURE_NOTIFY
-					| EventMask::VISIBILITY_CHANGE
-					| EventMask::PROPERTY_CHANGE
-					| EventMask::FOCUS_CHANGE
-					| EventMask::KEY_PRESS
-					| EventMask::KEY_RELEASE,
-			);
+			.event_mask(events);
 		if visual.colormap != 0 {
 			aux = aux.colormap(visual.colormap);
 		}
@@ -1001,7 +1007,9 @@ impl Toplevel {
 	fn release_pointer(&self) {
 		let xcb = self.x.xcb;
 		let _ = xcb.ungrab_pointer(x11rb::CURRENT_TIME);
-		let _ = xcb.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, self.x.input.pointer());
+		if self.x.input.uses_xi2() {
+			let _ = xcb.xinput_xi_ungrab_device(x11rb::CURRENT_TIME, self.x.input.pointer());
+		}
 	}
 
 	/// Moves the window with the pointer; whether the request went out.

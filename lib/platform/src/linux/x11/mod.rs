@@ -197,7 +197,7 @@ pub struct Conn {
 	pub data:        Data,
 	/// Theme cursors.
 	pub cursors:     Cursors,
-	/// `XInput` 2 and the keyboard.
+	/// The server's input protocol and device state.
 	pub input:       Input,
 	/// The input method (XIM).
 	pub ime:         Ime,
@@ -320,7 +320,7 @@ impl Conn {
 			argb = x.argb.is_some(),
 			sync,
 			screensaver,
-			xi = ?x.input.version(),
+			xi = ?x.input.version().unwrap_or_default(),
 			"X server set up"
 		);
 		Ok(x)
@@ -558,7 +558,9 @@ impl Conn {
 	/// the display as global input (raw `XInput` 2 events on the root).
 	#[cfg(feature = "global-input")]
 	pub fn monitor_input(&self, on: bool) {
-		input::monitor(self.xcb, self.root, on);
+		if self.input.uses_xi2() {
+			input::monitor(self.xcb, self.root, on);
+		}
 	}
 
 	/// Seconds since the user's last input (`MIT-SCREEN-SAVER`).
@@ -577,6 +579,14 @@ impl Conn {
 
 	/// Handles `event` from the server.
 	fn handle(&self, shared: &Rc<Shared>, event: Event) {
+		let (event, core_repeat) = if !self.input.uses_xi2()
+			&& let Event::KeyRelease(release) = &event
+			&& let Some(press) = input::core_repeat(self, release)
+		{
+			(Event::KeyPress(press), true)
+		} else {
+			(event, false)
+		};
 		if self.data.handle(self, shared, &event) {
 			return;
 		}
@@ -685,7 +695,7 @@ impl Conn {
 			Event::Error(err) => {
 				tracing::debug!(error = ?err.error_kind, request = err.major_opcode, "X request failed");
 			},
-			event => input::handle(self, shared, event),
+			event => input::handle(self, shared, event, core_repeat),
 		}
 	}
 }

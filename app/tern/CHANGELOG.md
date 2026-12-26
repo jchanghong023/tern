@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### Linux
+
+- CentOS 7 builds on older X11 servers without XI2.2, such as current Exceed, now work with standard keyboard and mouse input; XI2.2 and newer servers are unchanged
+
 ## 1.0.4
 
 ### Added

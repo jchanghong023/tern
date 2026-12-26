@@ -39,6 +39,6 @@ read -r digest _ < <(sha256sum < "$obj")
 compat=$CENTOS7_LINK_DIR/compat-$digest.o
 mv -f -- "$obj" "$compat"
 
-cargo rustc --release --locked --config unstable.shared-object-storage=false \
+TERN_CENTOS7_X11_CORE=1 cargo rustc --release --locked --config unstable.shared-object-storage=false \
     -p tern --bin tern --target x86_64-unknown-linux-gnu -- \
     -L "native=$CENTOS7_LINK_DIR" -C "link-arg=$compat"
