@@ -15,6 +15,7 @@ root=$PWD
 input=target/x86_64-unknown-linux-gnu/release/tern
 sysroot=$(realpath -e -- "$cache/sysroot")
 driver=$(realpath -e -- "$cache/driver/prefix")
+mesa=$(realpath -e -- "$cache/mesa/prefix")
 loader=$(realpath -e -- "$cache/loader/prefix")
 readonly bundle_dir=tern-$TERN_VERSION-centos7-x86_64
 readonly archive=$bundle_dir.tar.gz
@@ -58,17 +59,21 @@ for script in launch.sh with-xdg-runtime.sh; do
     record "$stage/bin/$script" "tools/centos7/$script" Tern
 done
 
-# Keep the one tested ICD and the original driver's cache timestamp.
+# Ship only the patched ICD. Keep the original archive's deterministic cache timestamp.
 manifest=share/vulkan/icd.d/lvp_icd.x86_64.json
 jq -e 'select(.ICD.library_path | split("/")[-1] == "libvulkan_lvp.so") | .ICD.library_path = "../lib/libvulkan_lvp.so"' \
-    "$driver/$manifest" > "$stage/icd/lvp_icd.json"
-record "$stage/icd/lvp_icd.json" "driver/prefix/$manifest" 'driver (relative library path)'
+    "$mesa/$manifest" > "$stage/icd/lvp_icd.json"
+record "$stage/icd/lvp_icd.json" "mesa/prefix/$manifest" 'patched Mesa (relative library path)'
 source_mtime=$(stat -Lc %Y -- "$driver/lib/libvulkan_lvp.so")
 [[ $source_mtime =~ ^[1-9][0-9]*$ ]] || fail 'Lavapipe needs a positive mtime for its disk cache'
 for component in driver loader; do
     cp -a -- "${!component}/share/licenses" "$stage/licenses/$component"
     cp -a -- "${!component}/share/provenance" "$stage/provenance/$component"
 done
+cp -a -- "$mesa/share/licenses/mesa" "$stage/licenses/mesa"
+record "$stage/licenses/mesa" 'mesa/prefix/share/licenses/mesa' 'rebuilt Mesa source licenses'
+install -Dm 0644 -- "$mesa/mesa.provenance" "$stage/provenance/mesa/mesa.provenance"
+record "$stage/provenance/mesa/mesa.provenance" 'mesa/prefix/mesa.provenance' 'patched Mesa source and patch'
 
 # Tern embeds its UI fonts. Its portable system-font scanner also looks at
 # XDG_DATA_DIRS, so ship the same architecture-independent base fallback.
@@ -105,12 +110,17 @@ add_library() {
     [[ $soname =~ ^[A-Za-z0-9_.+-]+\.so(\.[A-Za-z0-9_.+-]+)?$ ]] || fail "invalid library name: $soname ($consumer)"
     if host_glibc "$soname"; then return; fi
     if [[ -z $pinned && -v 'installed[$soname]' ]]; then return; fi
-    for dir in "${roots[@]}"; do
-        [[ -z $pinned || $dir == "$pinned" ]] || continue
-        if [[ -e $dir/$soname || -L $dir/$soname ]]; then path=$dir/$soname; break; fi
-    done
+    if [[ -n $pinned ]]; then
+        dir=$pinned
+        path=$dir/$soname
+    else
+        for dir in "${roots[@]}"; do
+            if [[ -e $dir/$soname || -L $dir/$soname ]]; then path=$dir/$soname; break; fi
+        done
+    fi
     [[ -n $path && -f $path ]] || fail "missing private library $soname required by $consumer"
     case $dir in
+        "$mesa/lib") prefix=$mesa ;;
         "$driver/lib") prefix=$driver ;;
         "$loader/lib") prefix=$loader ;;
         *) prefix=$sysroot ;;
@@ -141,6 +151,7 @@ add_library() {
             ln -s -- "$basename" "$stage/lib/$entry"
         fi
         case $prefix in
+            "$mesa") record "$stage/lib/$entry" "mesa/prefix/lib/$entry" 'provenance/mesa/mesa.provenance' ;;
             "$driver") record "$stage/lib/$entry" "driver/prefix/lib/$entry" 'provenance/driver/' ;;
             "$loader") record "$stage/lib/$entry" "loader/prefix/lib/$entry" 'provenance/loader/' ;;
             *) if [[ $entry == "$basename" ]]; then
@@ -155,7 +166,7 @@ add_library() {
 # Runtime loads these by SONAME; their closure is walked just like DT_NEEDED.
 consumer='Tern Vulkan/X11/xkb runtime'
 add_library libvulkan.so.1 "$loader/lib"
-add_library libvulkan_lvp.so "$driver/lib"
+add_library libvulkan_lvp.so "$mesa/lib"
 for soname in libxcb.so.1 libX11.so.6 libxkbcommon.so.0 libxkbcommon-x11.so.0; do add_library "$soname"; done
 for ((i=0; i<${#queue[@]}; i++)); do
     file=${queue[i]}

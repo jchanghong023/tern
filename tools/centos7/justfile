@@ -14,6 +14,6 @@ package-centos7:
     exec 8>target/.package-centos7.lock 9>"$CENTOS7_CACHE/.pipeline.lock"
     flock 8
     flock 9
-    for step in setup driver loader build package; do
+    for step in setup driver mesa-deps mesa loader build package; do
         bash "tools/centos7/$step.sh"
     done

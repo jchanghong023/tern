@@ -1,0 +1,234 @@
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -296,9 +296,11 @@
+       return NULL;
+    }
+ 
++   wsi_conn->has_present = pres_reply->present != 0;
++   bool sw_no_present = wsi_dev->sw && !wsi_conn->has_present;
+    wsi_conn->has_dri3 = dri3_reply->present != 0;
+ #ifdef HAVE_X11_DRM
+-   if (wsi_conn->has_dri3) {
++   if (wsi_conn->has_dri3 && !sw_no_present) {
+       xcb_dri3_query_version_cookie_t ver_cookie;
+       xcb_dri3_query_version_reply_t *ver_reply;
+ 
+@@ -312,7 +314,6 @@
+    }
+ #endif
+ 
+-   wsi_conn->has_present = pres_reply->present != 0;
+ #ifdef HAVE_X11_DRM
+    if (wsi_conn->has_present) {
+       xcb_present_query_version_cookie_t ver_cookie;
+@@ -329,7 +330,7 @@
+ #endif
+ 
+    wsi_conn->has_xfixes = xfixes_reply->present != 0;
+-   if (wsi_conn->has_xfixes) {
++   if (wsi_conn->has_xfixes && !sw_no_present) {
+       xcb_xfixes_query_version_cookie_t ver_cookie;
+       xcb_xfixes_query_version_reply_t *ver_reply;
+ 
+@@ -1095,6 +1096,7 @@
+    bool                                         has_dri3_modifiers;
+    bool                                         has_mit_shm;
+    bool                                         has_async_may_tear;
++   bool                                         sw_no_present;
+ 
+    xcb_connection_t *                           conn;
+    xcb_window_t                                 window;
+@@ -1489,6 +1491,8 @@
+    int stride_b = image->base.row_pitches[0];
+    size_t size = (hdr_len + stride_b * chain->extent.height) >> 2;
+    uint64_t max_req_len = xcb_get_maximum_request_length(chain->conn);
++   if (!max_req_len)
++      return VK_ERROR_SURFACE_LOST_KHR;
+ 
+    if (image->rectangle_count > 0) {
+       for (int i = 0; i < image->rectangle_count; i++) {
+@@ -1537,26 +1541,25 @@
+       }
+    }
+ 
+-   xcb_flush(chain->conn);
++   int flushed = xcb_flush(chain->conn);
+ 
+    /* We don't have queued present here.
+     * Immediately let application acquire again, but query geometry first so
+     * we can report OUT_OF_DATE on resize. */
+-   xcb_generic_error_t *err;
++   xcb_generic_error_t *err = NULL;
+ 
+    xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(chain->conn, geom_cookie, &err);
+    VkResult result = VK_SUCCESS;
+-   if (geom) {
+-      if (chain->extent.width != geom->width ||
+-          chain->extent.height != geom->height)
+-         result = VK_ERROR_OUT_OF_DATE_KHR;
+-   } else {
++   if (!geom || flushed <= 0)
+       result = VK_ERROR_SURFACE_LOST_KHR;
+-   }
++   else if (chain->extent.width != geom->width ||
++            chain->extent.height != geom->height)
++      result = VK_ERROR_OUT_OF_DATE_KHR;
+    free(err);
+    free(geom);
+ 
+-   wsi_queue_push(&chain->acquire_queue, image_index);
++   if (result == VK_SUCCESS)
++      wsi_queue_push(&chain->acquire_queue, image_index);
+    return result;
+ }
+ 
+@@ -2414,7 +2417,8 @@
+    /* Push a UINT32_MAX to wake up the manager */
+    wsi_queue_push(&chain->present_queue, UINT32_MAX);
+    thrd_join(chain->queue_manager, NULL);
+-   thrd_join(chain->event_manager, NULL);
++   if (!chain->sw_no_present)
++      thrd_join(chain->event_manager, NULL);
+ 
+    if (!chain->base.image_info.explicit_sync)
+       wsi_queue_destroy(&chain->acquire_queue);
+@@ -2423,12 +2427,14 @@
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       x11_image_finish(chain, pAllocator, &chain->images[i]);
+ #ifdef HAVE_X11_DRM
+-   xcb_void_cookie_t cookie;
+-   xcb_unregister_for_special_event(chain->conn, chain->special_event);
+-   cookie = xcb_present_select_input_checked(chain->conn, chain->event_id,
+-                                             chain->window,
+-                                             XCB_PRESENT_EVENT_MASK_NO_EVENT);
+-   xcb_discard_reply(chain->conn, cookie.sequence);
++   if (!chain->sw_no_present) {
++      xcb_unregister_for_special_event(chain->conn, chain->special_event);
++      xcb_void_cookie_t cookie =
++         xcb_present_select_input_checked(chain->conn, chain->event_id,
++                                          chain->window,
++                                          XCB_PRESENT_EVENT_MASK_NO_EVENT);
++      xcb_discard_reply(chain->conn, cookie.sequence);
++   }
+ #endif
+    mtx_destroy(&chain->present_progress_mutex);
+    u_cnd_monotonic_destroy(&chain->present_progress_cond);
+@@ -2547,7 +2553,11 @@
+    struct wsi_x11_connection *wsi_conn =
+       wsi_x11_get_connection(wsi_device, conn);
+    if (!wsi_conn)
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
++      return xcb_connection_has_error(conn) ? VK_ERROR_SURFACE_LOST_KHR :
++                                              VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   /* The existing software PutImage path needs no Present events. */
++   bool sw_no_present = wsi_device->sw && !wsi_conn->has_present;
+ 
+    /* Get number of images in our swapchain. This count depends on:
+     * - requested minimal image count
+@@ -2618,13 +2628,15 @@
+ 
+    uint32_t present_caps = 0;
+ #ifdef HAVE_X11_DRM
+-   xcb_present_query_capabilities_cookie_t present_query_cookie;
+-   xcb_present_query_capabilities_reply_t *present_query_reply;
+-   present_query_cookie = xcb_present_query_capabilities(conn, window);
+-   present_query_reply = xcb_present_query_capabilities_reply(conn, present_query_cookie, NULL);
+-   if (present_query_reply) {
+-      present_caps = present_query_reply->capabilities;
+-      free(present_query_reply);
++   if (!sw_no_present) {
++      xcb_present_query_capabilities_cookie_t present_query_cookie;
++      xcb_present_query_capabilities_reply_t *present_query_reply;
++      present_query_cookie = xcb_present_query_capabilities(conn, window);
++      present_query_reply = xcb_present_query_capabilities_reply(conn, present_query_cookie, NULL);
++      if (present_query_reply) {
++         present_caps = present_query_reply->capabilities;
++         free(present_query_reply);
++      }
+    }
+ #endif
+ 
+@@ -2700,6 +2712,7 @@
+    chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
+    chain->has_mit_shm = wsi_conn->has_mit_shm;
+    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
++   chain->sw_no_present = sw_no_present;
+ 
+    /* When images in the swapchain don't fit the window, X can still present them, but it won't
+     * happen by flip, only by copy. So this is a suboptimal copy, because if the client would change
+@@ -2729,26 +2742,28 @@
+     */
+    chain->copy_is_suboptimal = false;
+ #ifdef HAVE_X11_DRM
+-   /* For our swapchain we need to listen to following Present extension events:
+-    * - Configure: Window dimensions changed. Images in the swapchain might need
+-    *              to be reallocated.
+-    * - Complete: An image from our swapchain was presented on the output.
+-    * - Idle: An image from our swapchain is not anymore accessed by the X
+-    *         server and can be reused.
+-    */
+-   chain->event_id = xcb_generate_id(chain->conn);
+-   uint32_t event_mask = XCB_PRESENT_EVENT_MASK_CONFIGURE_NOTIFY |
+-                         XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY;
+-   if (!chain->base.image_info.explicit_sync)
+-      event_mask |= XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY;
+-   xcb_present_select_input(chain->conn, chain->event_id, chain->window, event_mask);
++   if (!sw_no_present) {
++      /* For our swapchain we need to listen to following Present extension events:
++       * - Configure: Window dimensions changed. Images in the swapchain might need
++       *              to be reallocated.
++       * - Complete: An image from our swapchain was presented on the output.
++       * - Idle: An image from our swapchain is not anymore accessed by the X
++       *         server and can be reused.
++       */
++      chain->event_id = xcb_generate_id(chain->conn);
++      uint32_t event_mask = XCB_PRESENT_EVENT_MASK_CONFIGURE_NOTIFY |
++                            XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY;
++      if (!chain->base.image_info.explicit_sync)
++         event_mask |= XCB_PRESENT_EVENT_MASK_IDLE_NOTIFY;
++      xcb_present_select_input(chain->conn, chain->event_id, chain->window, event_mask);
+ 
+-   /* Create an XCB event queue to hold present events outside of the usual
+-    * application event queue
+-    */
+-   chain->special_event =
+-      xcb_register_for_special_xge(chain->conn, &xcb_present_id,
+-                                   chain->event_id, NULL);
++      /* Create an XCB event queue to hold present events outside of the usual
++       * application event queue
++       */
++      chain->special_event =
++         xcb_register_for_special_xge(chain->conn, &xcb_present_id,
++                                      chain->event_id, NULL);
++   }
+ #endif
+    /* Create the graphics context. */
+    chain->gc = xcb_generate_id(chain->conn);
+@@ -2799,10 +2814,12 @@
+    if (ret != thrd_success)
+       goto fail_init_fifo_queue;
+ 
+-   ret = thrd_create(&chain->event_manager,
+-                     x11_manage_event_queue, chain);
+-   if (ret != thrd_success)
+-      goto fail_init_event_queue;
++   if (!sw_no_present) {
++      ret = thrd_create(&chain->event_manager,
++                        x11_manage_event_queue, chain);
++      if (ret != thrd_success)
++         goto fail_init_event_queue;
++   }
+ 
+    /* It is safe to set it here as only one swapchain can be associated with
+     * the window, and swapchain creation does the association. At this point
+@@ -2830,7 +2847,8 @@
+ 
+ fail_register:
+ #ifdef HAVE_X11_DRM
+-   xcb_unregister_for_special_event(chain->conn, chain->special_event);
++   if (!sw_no_present)
++      xcb_unregister_for_special_event(chain->conn, chain->special_event);
+ #endif
+    wsi_swapchain_finish(&chain->base);
+ 

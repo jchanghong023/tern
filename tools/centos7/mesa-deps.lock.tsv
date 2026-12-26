@@ -1,0 +1,13 @@
+# package<TAB>URL<TAB>SHA-256<TAB>archive members (tar wildcards allowed).
+# A dash uses the matching package URL and digest from driver.lock.tsv.
+llvmdev	https://conda.anaconda.org/conda-forge/linux-64/llvmdev-20.1.8-h3b15d91_0.conda	dc2060cc28c9057f13bd7bba9fdd5155982366844bf277d76e250bbe23fceb7b	bin/llvm-config include/llvm/* include/llvm-c/* lib/libLLVM.so
+# Same libstdc++ headers used to build the pinned LLVM; EL7's devtoolset forces the old ABI.
+libstdcxx-devel_linux-64	https://conda.anaconda.org/conda-forge/noarch/libstdcxx-devel_linux-64-14.3.0-h85bb3a7_103.conda	0a2a6298beb7225bb850011241b5be9dbeef52e5942d74c592f577b16c38334f	lib/gcc/x86_64-conda-linux-gnu/14.3.0/include/c++/*
+expat	https://conda.anaconda.org/conda-forge/linux-64/expat-2.11.0-hd2095e1_0.conda	c55333b379c242d3990a56a3ef60013b0ea3704e2416a3072b6895e1d2d5ab03	include/expat*.h lib/pkgconfig/expat.pc
+libdrm	-	-	include/libdrm/* include/xf86drm.h include/xf86drmMode.h lib/pkgconfig/libdrm.pc
+libxcb	-	-	include/xcb/* lib/pkgconfig/xcb.pc lib/pkgconfig/xcb-dri3.pc lib/pkgconfig/xcb-present.pc lib/pkgconfig/xcb-randr.pc lib/pkgconfig/xcb-shm.pc lib/pkgconfig/xcb-sync.pc lib/pkgconfig/xcb-xfixes.pc
+xorg-libx11	-	-	include/X11/Xlib-xcb.h lib/pkgconfig/x11-xcb.pc
+xorg-libxshmfence	-	-	include/X11/xshmfence.h lib/pkgconfig/xshmfence.pc
+xorg-libxdmcp	-	-	lib/pkgconfig/xdmcp.pc
+zstd	-	-	include/zstd.h include/zstd_errors.h lib/pkgconfig/libzstd.pc
+spirv-tools	-	-	include/spirv-tools/* lib/pkgconfig/SPIRV-Tools.pc
