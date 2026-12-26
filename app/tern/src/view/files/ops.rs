@@ -1073,11 +1073,12 @@ pub fn toggle_glimpse(app: &mut Tern, row: usize) {
 		.and_then(|g| app.session.pane(g.pane))
 		.and_then(|p| p.file())
 		.is_some_and(|b| b.file == file);
-	if shown {
+	if shown || super::opening::glimpsing_file(app, &file) {
+		super::opening::cancel_preview(app);
 		crate::view::glimpse::escape(app);
 	} else {
-		crate::view::glimpse::set_invoker(app, app.tree.root);
-		file::open(app, file::Open::new(file, file::Where::Glimpse));
+		let open = file::Open::new(file, file::Where::Glimpse);
+		super::opening::start(app, super::opening::Source::Direct, [open].into());
 	}
 	super::focus_rows(app);
 }

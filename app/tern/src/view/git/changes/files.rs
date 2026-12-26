@@ -1530,8 +1530,10 @@ fn handle_row_action(
 				toggle_folder(app, sheet, &key);
 			} else {
 				// Its hover card, when one shows, grows into the glimpse.
-				if let Some(file) = hover_file(app, row) {
-					crate::view::files::flyout::promote(app, &file);
+				if let Some(file) = hover_file(app, row)
+					&& let Some(from) = crate::view::files::flyout::promote(app, &file)
+				{
+					crate::view::glimpse::grow_from(app, from);
 				}
 				open_item(app, sheet, i, at);
 			}

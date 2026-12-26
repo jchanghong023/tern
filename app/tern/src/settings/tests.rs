@@ -306,7 +306,7 @@ fn round_trips_defaults_missing_keys_and_clamps_the_font() {
 		keymap: KeymapPreset::Tmux,
 		keymap_prefix: String::from("ctrl+a"),
 		agent_placement: AgentPlacement::ReplaceIfAlone,
-		reduce_motion: ReduceMotion::On,
+		reduce_motion: ReduceMotion::Off,
 		pointer_shape: PointerShape::Arrow,
 		scrollbar: Scrollbar::Always,
 		..Settings::default()
@@ -321,7 +321,7 @@ fn round_trips_defaults_missing_keys_and_clamps_the_font() {
 	assert!(saved.contains(r#""msaa": "4x""#), "{saved}");
 	assert!(saved.contains(r#""keymap": "tmux""#), "{saved}");
 	assert!(saved.contains(r#""agent_placement": "replace_if_alone""#), "{saved}");
-	assert!(saved.contains(r#""reduce_motion": "on""#), "{saved}");
+	assert!(saved.contains(r#""reduce_motion": "off""#), "{saved}");
 	assert!(saved.contains(r#""pointer_shape": "arrow""#), "{saved}");
 	assert!(saved.contains(r#""scrollbar": "always""#), "{saved}");
 	assert_eq!(settings.prompt(), None);
@@ -357,12 +357,13 @@ fn round_trips_defaults_missing_keys_and_clamps_the_font() {
 
 #[test]
 fn frame_rate_is_optional_and_independent_of_vsync() {
+	let default_rate = Settings::default().frame_rate;
 	assert_eq!(Settings::parse(br#"{"frame_rate":"60"}"#).frame_rate, FrameRate::Fps60);
 	let unknown = Settings::parse(br#"{"frame_rate":"75","font_size":16}"#);
-	assert_eq!(unknown.frame_rate, FrameRate::Display);
+	assert_eq!(unknown.frame_rate, default_rate);
 	assert_eq!(unknown.font_size, 16);
 	let vsync_off = Settings::parse(br#"{"sync_to_display":false}"#);
-	assert_eq!(vsync_off.frame_rate, FrameRate::Display);
+	assert_eq!(vsync_off.frame_rate, default_rate);
 	assert!(!vsync_off.render_options().vsync);
 	assert!(vsync_off.changes().unwrap().get("frame_rate").is_none());
 	for (frame_rate, expected) in
@@ -382,14 +383,14 @@ fn an_unreadable_value_defaults_alone_and_saves_keep_what_did_not_read() {
 	std::fs::write(
 		dir.join(FILE),
 		br#"{"tabs": "vertical", "widgets": [{"id": "cwd"}], "surface_wrap": false, "font_size": 15,
-		"from_a_newer_tern": {"x": 1}, "cursor": {"glide": "fast", "blink": false}}"#,
+		"from_a_newer_tern": {"x": 1}, "cursor": {"glide": "fast", "smooth_blink": true}}"#,
 	)
 	.expect("write");
 	let mut loaded = Settings::load_from(&dir);
 	assert_eq!(loaded.tabs, TabOrientation::default());
 	assert!(!loaded.widgets.is_empty() && !loaded.surface_wrap);
 	assert_eq!(loaded.font_size, 15);
-	assert_eq!((loaded.cursor.blink, loaded.cursor.glide), (false, 0));
+	assert_eq!((loaded.cursor.smooth_blink, loaded.cursor.glide), (true, 0));
 	loaded.font_size = 16;
 	loaded.widgets.clear();
 	write(&dir, loaded.changes().expect("json")).expect("save");
@@ -403,7 +404,7 @@ fn an_unreadable_value_defaults_alone_and_saves_keep_what_did_not_read() {
 			"surface_wrap": false,
 			"font_size": 16,
 			"from_a_newer_tern": {"x": 1},
-			"cursor": {"glide": "fast", "blink": false},
+			"cursor": {"glide": "fast", "smooth_blink": true},
 		})
 	);
 }

@@ -73,7 +73,8 @@ use stencil_ui::{
 
 use super::{
 	Tern,
-	file::{self, FileRef, Open, Where},
+	file::{FileRef, Open, Where},
+	opening,
 };
 use crate::{
 	browse, filetree,
@@ -1322,11 +1323,27 @@ fn pane_drop(
 			.map(|path| crate::pathlink::join(&p.dir.path, path))
 			.collect();
 		let dir = edge.unwrap_or(Dir::Right);
-		if open_files(app, host, &files, |last| last.map_or(first, |l| Where::Split(l, dir))) {
-			keys_to_pane(app);
-			return;
-		}
+		open_files(app, host, files, first, Some(dir), move |app, taken| {
+			if taken {
+				keys_to_pane(app);
+			} else {
+				pane_drop_paths(app, pane, host, paths, editor, x, y);
+			}
+		});
+	} else {
+		pane_drop_paths(app, pane, host, paths, editor, x, y);
 	}
+}
+
+fn pane_drop_paths(
+	app: &mut Tern,
+	pane: u64,
+	host: HostId,
+	paths: Vec<PathBuf>,
+	editor: bool,
+	x: f32,
+	y: f32,
+) {
 	if editor {
 		return;
 	}
@@ -1365,25 +1382,26 @@ fn keys_to_pane(app: &mut Tern) {
 	crate::view::stage::focus_grid(app);
 }
 
-/// Opens the files among `paths` (on `host`) in file blocks, each where
-/// `how` says given the block the one before opened in (`None` for the
-/// first). At most [`OPEN_MAX`] (the tree's multi-open); false when none
-/// opened (folders never open in blocks); one a plugin's route took
-/// counts as opened.
+/// Opens the files among `paths` in file blocks. The opening queue skips
+/// directories off-thread and chains edge splits from the previous block.
 fn open_files(
 	app: &mut Tern,
 	host: HostId,
-	paths: &[PathBuf],
-	how: impl Fn(Option<u64>) -> Where,
-) -> bool {
-	let (mut last, mut taken) = (None, false);
-	for path in paths.iter().filter(|p| !is_folder(host, p)).take(OPEN_MAX) {
-		let open = Open::new(FileRef { host, path: path.clone() }, how(last));
-		let opened = file::open_from(app, open, crate::plugins::Origin::Drop);
-		taken |= opened != file::Opened::Failed;
-		last = opened.block().or(last);
+	paths: Vec<PathBuf>,
+	first: Where,
+	next_split: Option<Dir>,
+	finish: impl FnOnce(&mut Tern, bool) + 'static,
+) {
+	if paths.is_empty() {
+		finish(app, false);
+		return;
 	}
-	taken
+	let opens = paths
+		.into_iter()
+		.map(|path| Open::new(FileRef { host, path }, first))
+		.collect();
+	let source = opening::Source::Drop { next_split, limit: OPEN_MAX, finish: Box::new(finish) };
+	opening::start(app, source, opens);
 }
 
 // ------------------------------------------------- onto the New tab button
@@ -1421,8 +1439,12 @@ pub fn attach_new_tab(doc: &mut Document, node: NodeId) {
 		let files = ev.data.as_ref().map_or_default(|d| d.files.clone());
 		crate::view::defer(doc, move |app| {
 			let (host, paths) = dropped_files(app, files);
-			if fits && open_files(app, host, &paths, |_| Where::Tab) {
-				keys_to_pane(app);
+			if fits {
+				open_files(app, host, paths, Where::Tab, None, |app, taken| {
+					if taken {
+						keys_to_pane(app);
+					}
+				});
 			}
 		});
 	});
@@ -1433,18 +1455,6 @@ pub fn attach_new_tab(doc: &mut Document, node: NodeId) {
 /// it drags none.
 fn tab_verdict_doc(meta: &DragMeta, ev: &Event) -> Option<bool> {
 	files_host_doc(meta, ev).map(|host| host == meta.current_host)
-}
-
-/// Whether `path` on `host` is a folder, as far as this machine can tell.
-#[cfg(native)]
-fn is_folder(host: HostId, path: &Path) -> bool {
-	host == hosts::LOCAL && path.is_dir()
-}
-
-/// Never: a browser tab can't tell.
-#[cfg(wasm)]
-const fn is_folder(_: HostId, _: &Path) -> bool {
-	false
 }
 
 #[cfg(test)]

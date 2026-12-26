@@ -344,11 +344,14 @@ fn click(app: &mut Tern, i: usize, deep: bool) {
 		Some((_, _, true)) => toggle_row(app, i, deep),
 		Some((host, path, false)) if app.session.settings.file_tree.preview_click => {
 			// Its hover card, when one shows, grows into the glimpse.
-			super::flyout::promote(app, &FileRef { host, path });
-			activate(app, i, Where::Glimpse, false);
+			let grow = super::flyout::promote(app, &FileRef { host, path });
+			super::activate_from(app, i, Where::Glimpse, false, grow);
 			focus_rows(app);
 		},
-		Some((_, _, false)) => super::flyout::dismiss(app),
+		Some((_, _, false)) => {
+			super::opening::cancel_preview(app);
+			super::flyout::dismiss(app);
+		},
 		None => {},
 	}
 }
@@ -437,6 +440,7 @@ pub(super) fn set_title(app: &mut Tern, node: NodeId, i: usize) {
 /// Opens or closes row `i`'s folder (`deep`: its folders too, not into
 /// ignored ones, at most [`DEEP_LIMIT`] new rows).
 pub fn toggle_row(app: &mut Tern, i: usize, deep: bool) {
+	super::opening::cancel_preview(app);
 	let now = app.ui.now;
 	let view = filetree::view_of(&app.session.settings.file_tree);
 	let files = &mut app.session.files;
@@ -908,6 +912,7 @@ fn cmd_char(app: &mut Tern, c: char, shift: bool, alt: bool, ctrl: bool) -> bool
 /// multi-selection to the cursor, the filter, then focus back to the
 /// focused block.
 fn escape(app: &mut Tern) -> bool {
+	super::opening::cancel_preview(app);
 	if crate::view::panedrag::cancel(app) || crate::view::glimpse::escape(app) {
 		return true;
 	}
@@ -1076,9 +1081,12 @@ fn expand_all(app: &mut Tern) {
 /// Opens the selected files (at most 20) per `how`.
 pub fn open_selection(app: &mut Tern, how: Where, focus_editor: bool) {
 	let rows = app.session.files.root().map_or_default(filetree::top_most);
-	let files: Vec<usize> = rows
+	let files: Vec<FileRef> = rows
 		.into_iter()
-		.filter(|&i| super::row_path(app, i).is_some_and(|(_, _, d)| !d))
+		.filter_map(|i| {
+			let (host, path, dir) = super::row_path(app, i)?;
+			(!dir).then_some(FileRef { host, path })
+		})
 		.collect();
 	if files.len() > 20 {
 		stencil_kit::toast_level(
@@ -1088,10 +1096,13 @@ pub fn open_selection(app: &mut Tern, how: Where, focus_editor: bool) {
 			"",
 		);
 	}
-	for (k, i) in files.into_iter().take(20).enumerate() {
-		let how = if k == 0 { how } else { Where::Beside };
-		activate(app, i, how, focus_editor);
-	}
+	let opens = files
+		.into_iter()
+		.take(20)
+		.enumerate()
+		.map(|(k, file)| super::file::Open::new(file, if k == 0 { how } else { Where::Beside }))
+		.collect();
+	super::opening::start(app, super::opening::Source::Tree { focus_editor, grow: None }, opens);
 }
 
 impl Tern {

@@ -17,7 +17,11 @@ versions (`src/changelog.rs`).
 
 #### Linux
 
-- CentOS 7 builds on older X11 servers without XI2.2, such as current Exceed, now work with standard keyboard and mouse input; XI2.2 and newer servers are unchanged
+- CentOS 7 builds on older X11 servers without XI2.2, such as current Exceed, now work with standard keyboard and mouse input, including arrow keys without XKB; XI2.2 and newer servers are unchanged, and first launch uses lighter defaults
+
+### Fixed
+
+- Files: opening a file from a slow folder no longer freezes the window, and late results no longer replace newer selections
 
 ## 1.0.4
 

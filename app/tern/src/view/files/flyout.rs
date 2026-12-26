@@ -36,7 +36,7 @@ use stencil_ui::{
 };
 
 use super::FileRef;
-use crate::view::{Tern, defer_tracked, glimpse, quicklook};
+use crate::view::{Tern, defer_tracked, quicklook};
 
 /// How long (ms) the pointer rests on a file row before its card shows.
 /// Matches the surface hovercard's 350/200/150 ms timing.
@@ -326,21 +326,19 @@ fn key(app: &mut Tern, escape: bool) {
 	dismiss(app);
 }
 
-/// A click on `file`'s row glimpses it: when its card shows, the card goes
-/// and the glimpse grows out of it. Whether a card showed.
-pub fn promote(app: &mut Tern, file: &FileRef) -> bool {
+/// Dismiss the card and return the box the glimpse should grow out of.
+pub(in crate::view) fn promote(app: &mut Tern, file: &FileRef) -> Option<stencil_ui::gfx::Rect> {
 	let Some(card) = quicklook::row_card(app)
 		.filter(|(_, f)| *f == file)
 		.map(|(n, _)| n)
 	else {
 		dismiss(app);
-		return false;
+		return None;
 	};
 	let from = app.ui.rect(card).raw();
-	glimpse::grow_from(app, from);
 	quicklook::close(app);
 	let fly = &mut app.tree.flyout;
 	fly.watch.dismiss(Some(file.clone()), app.ui.now, WARM_MS);
 	fly.pressed = false;
-	true
+	Some(from)
 }

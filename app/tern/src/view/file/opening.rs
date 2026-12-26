@@ -13,6 +13,30 @@ use super::*;
 /// path, or nothing more), else [`open`].
 pub fn open_from(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Opened {
 	open.file.path = resolve(app, &open.file);
+	match route_open(app, open, origin, |_, _| true) {
+		RoutedOpen::Done(opened) => opened,
+		RoutedOpen::File(mut open, pages, redirected) => {
+			if redirected {
+				open.file.path = resolve(app, &open.file);
+			}
+			open_resolved(app, open, pages).into()
+		},
+	}
+}
+
+pub(in crate::view) enum RoutedOpen {
+	Done(Opened),
+	/// The file, whether HTML opens as a page, and whether the plugin
+	/// supplied a new path that still needs resolving.
+	File(Open, bool, bool),
+}
+
+pub(in crate::view) fn route_open(
+	app: &mut Tern,
+	mut open: Open,
+	origin: plugins::Origin,
+	before_effect: impl FnOnce(&mut Tern, &FileRef) -> bool,
+) -> RoutedOpen {
 	// A file association asks to see the file, not for another copy of
 	// its tab. A different file still gets a tab of its own.
 	if origin == plugins::Origin::System
@@ -35,36 +59,42 @@ pub fn open_from(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Ope
 		how: String::from(how_name(open.how)),
 		origin,
 	};
-	match plugins::route_open(app, &request) {
-		None => {},
+	let redirected = match plugins::route_open(app, &request) {
+		None => false,
 		Some(Decision::Block { kind, args }) => {
+			if !before_effect(app, &open.file) {
+				return RoutedOpen::Done(Opened::Failed);
+			}
 			let dir = open.file.path.parent().map(Path::to_path_buf);
 			let id = app
 				.session
 				.routed_plugin_block(open.file.host, &kind, args, dir, open.how);
 			app.render();
-			return id.into();
+			return RoutedOpen::Done(id.into());
 		},
 		Some(Decision::Url(url)) => {
+			if !before_effect(app, &open.file) {
+				return RoutedOpen::Done(Opened::Failed);
+			}
 			let focus = app.session.focus_id().unwrap_or_default();
 			if !crate::view::routed_link(app, focus, &url, Modifiers::default()) {
 				crate::view::follow_link(app, focus, &url, Modifiers::default(), false);
 			}
-			return Opened::Routed;
+			return RoutedOpen::Done(Opened::Routed);
 		},
 		Some(Decision::Path { path, how }) => {
 			open.file.path = PathBuf::from(path);
-			open.file.path = resolve(app, &open.file);
 			if let Some(how) = how.and_then(|h| plugins::how(&h, app.session.focus_id())) {
 				open.how = how;
 			}
+			true
 		},
-		Some(Decision::Handled) => return Opened::Routed,
-	}
+		Some(Decision::Handled) => return RoutedOpen::Done(Opened::Routed),
+	};
 	// A glimpse from the Files pane, the palette or the like keeps showing
 	// the source; a link's shows the page as it always did.
 	let pages = origin == plugins::Origin::Link || open.how != Where::Glimpse;
-	open_resolved(app, open, pages).into()
+	RoutedOpen::File(open, pages, redirected)
 }
 
 /// A link whose plugin route was already tried.
@@ -122,17 +152,42 @@ fn open_with_policy(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> 
 	open_resolved(app, open, pages)
 }
 
-fn open_resolved(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
+pub(in crate::view) fn open_resolved(app: &mut Tern, open: Open, pages: bool) -> Option<u64> {
+	open_resolved_at(app, open, pages, None)
+}
+
+pub(in crate::view) fn open_resolved_in_background(
+	app: &mut Tern,
+	mut open: Open,
+	pages: bool,
+	space: u64,
+) -> Option<u64> {
+	open.how = Where::Tab;
+	open_resolved_at(app, open, pages, Some(space))
+}
+
+fn open_resolved_at(
+	app: &mut Tern,
+	mut open: Open,
+	pages: bool,
+	background: Option<u64>,
+) -> Option<u64> {
 	// Every way of opening ends here: the system's (`--open-file`, Finder)
 	// come before the first frame.
 	#[cfg(native)]
-	if open.file.host == crate::session::hosts::LOCAL && app.session.opening_daemon() {
+	if background.is_none()
+		&& open.file.host == crate::session::hosts::LOCAL
+		&& app.session.opening_daemon()
+	{
 		app.daemon_ux.files.push(Held { open, pages });
 		return None;
 	}
 	let _span = tracing::debug_span!("file_open", path = %open.file.path.display()).entered();
-	// On the phone a file opens as a page over where it was asked for.
-	open.how = phone::how(app, open.how);
+	// On the phone a foreground file opens as a page over where it was asked
+	// for.
+	if background.is_none() {
+		open.how = phone::how(app, open.how);
+	}
 	let page = pages
 		&& open.file.host == crate::session::hosts::LOCAL
 		&& open.line.is_none()
@@ -170,11 +225,15 @@ fn open_resolved(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
 			return Some(id);
 		}
 	}
+	let origin = crate::view::profiler::origin(app);
 	// Record departure location in global jump history before opening/switching
 	// files.
-	nav::record_current(app);
-	let origin = crate::view::profiler::origin(app);
-	let opened = app.session.open_file(&open)?;
+	let opened = if let Some(space) = background {
+		app.session.open_file_in_background(&open.file, space)?
+	} else {
+		nav::record_current(app);
+		app.session.open_file(&open)?
+	};
 	if !open.file.is_note() && (opened.fresh || app.files.routes.contains_key(&opened.id)) {
 		let epoch = app.session.pane(opened.id)?.file()?.epoch;
 		let reading = app

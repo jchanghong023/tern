@@ -94,7 +94,7 @@ pub fn show_entry_menu(app: &mut Tern, pane_id: u64, entry: EntryItem, x: f32, y
 						),
 						on:    false,
 						run:   Rc::new(move |app: &mut Tern| {
-							ops::open_file(app, host, p_beside.clone(), Where::Beside);
+							ops::open_file(app, pane_id, p_beside.clone(), Where::Beside);
 						}),
 					},
 					menus::RowButton {
@@ -102,7 +102,7 @@ pub fn show_entry_menu(app: &mut Tern, pane_id: u64, entry: EntryItem, x: f32, y
 						title: tr!("files_carly.files_menu.open_in_new_tab").into_owned(),
 						on:    false,
 						run:   Rc::new(move |app: &mut Tern| {
-							ops::open_file(app, host, p_tab.clone(), Where::Tab);
+							ops::open_file(app, pane_id, p_tab.clone(), Where::Tab);
 						}),
 					},
 				],

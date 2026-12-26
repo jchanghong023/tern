@@ -37,6 +37,8 @@ This costs roughly `width x height x 4` bytes for the client cache plus a simila
 
 The separate input fallback in this package uses traditional X11 input when the server lacks XI2.2. Behavior on XI2.2 and newer servers is unchanged. Touch, fine scrolling and other XI features are limited, and Chinese input depends on XIM. The old WSL run below predates the Mesa fix and does not validate these fallbacks on the company Exceed server. Native Linux 3.10 has not been tested.
 
+Not yet re-checked on the company Exceed server: arrow keys are now read from the server's core keyboard map when XKB is absent, Files/Explorer file opening no longer blocks the window while a slow path resolves (late results are dropped), and a first launch uses lighter defaults (CPU rendering, lower frame rate, reduced motion) without changing saved settings.
+
 ## Prior WSL run (Tern v1.0.4)
 
 The following commands are historical evidence, not prerequisites. `build.sh` now replaces the old compile entry; `package.sh` and `verify.sh` replace the manual packaging and archive checks. The old Release was built from `/root/tern` on Ubuntu 26.04 in WSL:

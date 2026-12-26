@@ -1143,13 +1143,21 @@ impl Ime {
 		let Some(win) = Conn::window_of(shared, key.window) else {
 			return;
 		};
+		if !x.input.uses_xi2() {
+			super::input::dispatch_core_key(
+				x,
+				shared,
+				&win,
+				key.keycode,
+				key.state,
+				key.down,
+				key.repeat,
+			);
+			return;
+		}
 		let Some(code) = u32::from(key.keycode).checked_sub(8) else {
 			return;
 		};
-		if !x.input.uses_xi2() {
-			super::input::with_core_state(shared, key.state, || win.key(code, key.down, key.repeat));
-			return;
-		}
 		let latest = self.state.borrow().xkb.filter(|xkb| xkb.core != key.state);
 		let seat = &shared.seat;
 		let set = |mods: [u32; 3], groups: [u32; 3]| {

@@ -58,6 +58,7 @@ pub mod drag;
 pub mod flyout;
 pub mod input;
 pub mod menu;
+mod opening;
 pub mod ops;
 pub mod order;
 pub mod phone;
@@ -508,6 +509,7 @@ pub struct TreeView {
 	pub ops:      ops::OpsState,
 	/// The hover card's timing ([`flyout`]).
 	pub flyout:   flyout::Flyout,
+	opens:        opening::Queue,
 	/// The phone's page ([`phone`]).
 	pub phone:    phone::Page,
 }
@@ -916,6 +918,7 @@ pub fn here(app: &Tern) -> Option<NodeIx> {
 /// header, rows and cards.
 pub fn sync(app: &mut Tern) {
 	let _span = tracing::trace_span!("files_sync").entered();
+	opening::cancel_stale(app);
 	let on_phone = super::phone::on(app);
 	if on_phone || phone::is_open(app) {
 		phone::sync(app);
@@ -952,6 +955,7 @@ pub fn sync(app: &mut Tern) {
 	if open {
 		// First: the root it follows decides whether the pane shows.
 		filetree::follow(&mut app.session);
+		opening::cancel_stale(app);
 	}
 	drag::sync_meta(app);
 	let shows = open && !unreadable(app);
@@ -1656,6 +1660,16 @@ fn clear_path(app: &mut Tern, i: usize) {
 /// glimpse opens from the pane, whose presses leave it open
 /// ([`super::glimpse::set_invoker`]); `focus_editor` focuses it.
 pub fn activate(app: &mut Tern, i: usize, how: file::Where, focus_editor: bool) {
+	activate_from(app, i, how, focus_editor, None);
+}
+
+fn activate_from(
+	app: &mut Tern,
+	i: usize,
+	how: file::Where,
+	focus_editor: bool,
+	grow: Option<Rect>,
+) {
 	let Some((host, path, dir)) = row_path(app, i) else {
 		return;
 	};
@@ -1663,19 +1677,15 @@ pub fn activate(app: &mut Tern, i: usize, how: file::Where, focus_editor: bool) 
 		input::toggle_row(app, i, false);
 		return;
 	}
-	if how == file::Where::Glimpse {
-		super::glimpse::set_invoker(app, app.tree.root);
-	}
 	let open = file::Open::new(FileRef { host, path }, how);
-	let opened = file::open_from(app, open, crate::plugins::Origin::Files).block();
-	match opened {
-		Some(id) if focus_editor && how == file::Where::Glimpse => {
-			app.session.focus(id);
-			app.render();
-		},
-		Some(_) if !focus_editor => focus_rows(app),
-		_ => {},
-	}
+	opening::start(app, opening::Source::Tree { focus_editor, grow }, [open].into());
+}
+
+/// Opens a file picked from an Explorer block.
+pub(super) fn open_in_explorer(app: &mut Tern, pane: u64, path: PathBuf, how: file::Where) {
+	let host = hosts::host_of(pane);
+	let open = file::Open::new(FileRef { host, path }, how);
+	opening::start(app, opening::Source::Explorer, [open].into());
 }
 
 /// Row `i`, a file, shows in the glimpse when one shows a file (the cursor
@@ -1686,8 +1696,11 @@ pub fn follow_glimpse(app: &mut Tern, i: usize) {
 		.glimpse()
 		.and_then(|g| app.session.pane(g.pane))
 		.is_some_and(|p| p.file().is_some());
-	if glimpsing && matches!(row_path(app, i), Some((_, _, false))) {
+	let pending = opening::glimpsing(app);
+	if (glimpsing || pending) && matches!(row_path(app, i), Some((_, _, false))) {
 		activate(app, i, file::Where::Glimpse, false);
+	} else if pending {
+		opening::cancel_preview(app);
 	}
 }
 
@@ -1882,6 +1895,7 @@ pub fn poll(app: &mut Tern) {
 	};
 	let before = answer(app);
 	let Some(effects) = filetree::poll(&mut app.session) else {
+		opening::poll(app);
 		return;
 	};
 	let mut render = false;
@@ -1906,8 +1920,8 @@ pub fn poll(app: &mut Tern) {
 				render = true;
 			},
 			Effect::Preview(host, path) => {
-				file::open(app, file::Open::new(FileRef { host, path }, file::Where::Preview));
-				render = true;
+				let open = file::Open::new(FileRef { host, path }, file::Where::Preview);
+				opening::start(app, opening::Source::Direct, [open].into());
 			},
 			Effect::Rename(path) => ops::rename_path(app, &path),
 		}
@@ -1923,6 +1937,7 @@ pub fn poll(app: &mut Tern) {
 	{
 		app.tree.apply_ms = stencil_window::perf::thread_cpu_ms() - start;
 	}
+	opening::poll(app);
 }
 
 /// Asks for a closed folder's listing when the pointer rests on it

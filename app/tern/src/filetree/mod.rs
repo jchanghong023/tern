@@ -323,12 +323,40 @@ struct Pending {
 	kind:   Step,
 	/// What the toast says ("Moved 3 items to Trash").
 	label:  String,
-	/// Open a single new file as a preview once made.
-	open:   bool,
+	/// Open a single new file as a preview in the context that made it.
+	open:   Option<PreviewAt>,
 	/// A single suffixed paste opens rename.
 	rename: bool,
 	/// A permanent delete: what it did is gone, so nothing to select.
 	delete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreviewAt {
+	tab:   Option<u64>,
+	focus: Option<(u64, Option<u64>)>,
+	root:  Option<RootKey>,
+}
+
+impl PreviewAt {
+	fn capture(session: &Session) -> Self {
+		Self {
+			tab:   session.tab().map(|t| t.id),
+			focus: session
+				.focused()
+				.map(|p| (p.id, p.file().map(|file| file.epoch))),
+			root:  session.files.root().map(|r| r.key.clone()),
+		}
+	}
+
+	fn current(&self, session: &Session) -> bool {
+		self.tab == session.tab().map(|t| t.id)
+			&& self.focus
+				== session
+					.focused()
+					.map(|p| (p.id, p.file().map(|file| file.epoch)))
+			&& self.root.as_ref() == session.files.root().map(|r| &r.key)
+	}
 }
 
 /// What an operation was.
@@ -379,6 +407,8 @@ pub struct Files {
 	pending:            HashMap<u32, Pending>,
 	/// Operation ids.
 	next_op:            u32,
+	/// Only the latest file operation may open a preview.
+	preview_op:         Option<u32>,
 	/// Filter generations.
 	next_filter:        u32,
 	/// Paths cut to the pasteboard (dimmed until pasted).
@@ -1548,9 +1578,13 @@ pub fn run_op_on(
 	rename: bool,
 ) {
 	let _span = tracing::debug_span!("filetree_operation").entered();
+	let open = open.then(|| PreviewAt::capture(session));
 	let files = &mut session.files;
 	files.next_op += 1;
 	let id = files.next_op;
+	if open.is_some() {
+		files.preview_op = Some(id);
+	}
 	tracing::debug!(id, host, "filetree operation requested");
 	let delete = matches!(op, Op::Delete { .. });
 	files
@@ -1578,7 +1612,7 @@ pub fn undo(session: &mut Session, redo: bool) -> bool {
 		host: step.host,
 		kind,
 		label: step.label,
-		open: false,
+		open: None,
 		rename: false,
 		delete: false,
 	});
@@ -1587,13 +1621,31 @@ pub fn undo(session: &mut Session, redo: bool) -> bool {
 	true
 }
 
+pub(crate) fn cancel_op_preview(session: &mut Session) {
+	session.files.preview_op = None;
+}
+
+pub(crate) fn cancel_stale_op_preview(session: &mut Session) {
+	if let Some(id) = session.files.preview_op
+		&& let Some(at) = session.files.pending.get(&id).and_then(|p| p.open.as_ref())
+		&& !at.current(session)
+	{
+		cancel_op_preview(session);
+	}
+}
+
 /// An operation finished: history, toast, selection and editor blocks.
 fn op_done(session: &mut Session, id: u32, outcome: Outcome, effects: &mut Vec<Effect>) {
 	let view = view_of(&session.settings.file_tree);
-	let files = &mut session.files;
-	let Some(pending) = files.pending.remove(&id) else {
+	let Some(pending) = session.files.pending.remove(&id) else {
 		return;
 	};
+	let preview = session.files.preview_op == Some(id)
+		&& pending.open.as_ref().is_some_and(|at| at.current(session));
+	let files = &mut session.files;
+	if files.preview_op == Some(id) {
+		files.preview_op = None;
+	}
 	let host = pending.host;
 	let ok = outcome.errors.is_empty();
 	tracing::debug!(
@@ -1685,9 +1737,7 @@ fn op_done(session: &mut Session, id: u32, outcome: Outcome, effects: &mut Vec<E
 			made = Some(first);
 		}
 	}
-	if pending.open
-		&& let [one] = outcome.done.as_slice()
-	{
+	if preview && let [one] = outcome.done.as_slice() {
 		effects.push(Effect::Preview(host, one.clone()));
 	}
 	if pending.rename

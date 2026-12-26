@@ -133,25 +133,33 @@ pub fn resolve(app: &Tern, file: &FileRef) -> PathBuf {
 /// Capture the focused directory and expand `~` now, leaving filesystem
 /// access to the caller's worker. Notes have no filesystem identity.
 pub fn resolve_job(app: &Tern, file: &FileRef) -> impl FnOnce() -> PathBuf + Send + use<> {
+	resolve_job_from(file, app.session.focused().map(|p| (p.id, p.dir.path.as_path())))
+}
+
+/// Identifies a path relative to the pane that asked for it, even if
+/// that pane is no longer focused when a plugin redirects the open.
+pub(in crate::view) fn resolve_job_from(
+	file: &FileRef,
+	focus: Option<(u64, &Path)>,
+) -> impl FnOnce() -> PathBuf + Send + use<> {
+	use crate::session::hosts;
 	let host = file.host;
 	let note = file.is_note();
 	let path = if note {
 		file.path.clone()
 	} else {
 		anchored(host, &file.path, || {
-			// Another host's pane is no directory of this file's.
-			app.session
-				.focused()
-				.filter(|p| crate::session::hosts::host_of(p.id) == host)
+			focus
+				.filter(|(pane, _)| hosts::host_of(*pane) == host)
 				.map_or_else(
 					|| {
-						if crate::session::hosts::on_this_machine(host) {
+						if hosts::on_this_machine(host) {
 							crate::session::home_dir()
 						} else {
 							PathBuf::from("~")
 						}
 					},
-					|p| p.dir.path.clone(),
+					|(_, dir)| dir.to_path_buf(),
 				)
 		})
 	};

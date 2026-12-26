@@ -54,6 +54,9 @@ const FILE: &str = "settings.json";
 /// Environment variable that relocates the config directory.
 pub const CONFIG_DIR_ENV: &str = "TERN_CONFIG_DIR";
 
+/// Whether to use the CentOS 7 X11 build's lightweight defaults.
+const CENTOS7_CORE: bool = option_env!("TERN_CENTOS7_X11_CORE").is_some();
+
 /// [`Settings::terminal_ime`]'s default: on, except on Android.
 ///
 /// Android keyboards (Samsung's, Gboard's predictions) hold a word back as
@@ -295,12 +298,11 @@ impl FrameRate {
 
 /// What draws Tern's windows ([`Settings::renderer`]); read once per start
 /// (`crate::gpu::options`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Renderer {
 	/// The system's GPU, moving off one that stopped responding while Tern
 	/// drew (to the integrated GPU, else the CPU off macOS).
-	#[default]
 	Auto,
 	/// The high-performance GPU, even one that stopped responding before.
 	Gpu,
@@ -309,6 +311,12 @@ pub enum Renderer {
 	/// The CPU: slower, but independent of the GPU and its driver. Windows
 	/// and Linux only; macOS draws as on `Auto`.
 	Cpu,
+}
+
+impl Default for Renderer {
+	fn default() -> Self {
+		if CENTOS7_CORE { Self::Cpu } else { Self::Auto }
+	}
 }
 
 /// The settings the window's device opens for ([`Settings::saved_gpu`]).
@@ -515,7 +523,7 @@ pub struct Settings {
 	pub right_click:             RightClick = RightClick::Paste,
 	/// Eased mouse-wheel steps in terminals, editors and lists; off,
 	/// scrolling is immediate and terminals use whole rows.
-	pub smooth_scroll:           bool = true,
+	pub smooth_scroll:           bool = !CENTOS7_CORE,
 	/// Scrolling rubber-bands past the ends (terminal grids, file blocks,
 	/// editors, lists); off, it stops dead there.
 	pub overscroll:              bool = true,
@@ -538,7 +546,11 @@ pub struct Settings {
 	/// When terminals show their scrollbar: while scrolling, always or never.
 	pub scrollbar:               Scrollbar,
 	/// Whether motion is reduced: following the system, always, or never.
-	pub reduce_motion:           ReduceMotion = ReduceMotion::System,
+	pub reduce_motion:           ReduceMotion = if CENTOS7_CORE {
+		ReduceMotion::On
+	} else {
+		ReduceMotion::System
+	},
 	/// How hard terminals ripple when files are dropped onto them or a
 	/// bell rings.
 	pub ripples:                 Ripples,
@@ -1076,24 +1088,28 @@ pub struct Settings {
 	pub park_pile_size:          f32 = 1.0,
 	/// Shape edges are anti-aliased; off draws them hard (MSAA still
 	/// smooths them).
-	pub antialias:               bool = true,
+	pub antialias:               bool = !CENTOS7_CORE,
 	/// Every glyph lands on a whole device pixel, as in most terminals
 	/// (`-stencil-text-snap: pixel` on the root, set by
 	/// `view::Tern::render`); off, glyphs keep quarter-pixel positions.
-	pub snap_text:               bool,
+	pub snap_text:               bool = CENTOS7_CORE,
 	/// Multisample anti-aliasing: shapes shaded per sample.
 	pub msaa:                    Msaa,
 	/// Most frames a second a window draws, rounded down to a whole share of
 	/// its display's refresh (60 draws 55 on a 165 Hz display); `Display`
-	/// (the default) draws on every refresh.
-	pub frame_rate:              FrameRate = FrameRate::Display,
+	/// draws on every refresh.
+	pub frame_rate:              FrameRate = if CENTOS7_CORE {
+		FrameRate::Fps30
+	} else {
+		FrameRate::Display
+	},
 	/// Frames present on the display's refresh (vsync), the default; off
 	/// presents each at once (may tear). It doesn't change how many frames
 	/// are drawn ([`Settings::frame_rate`]).
 	pub sync_to_display:         bool = true,
 	/// Frames the GPU may queue ahead of the display (1–
 	/// [`MAX_FRAMES_QUEUED`]).
-	pub frames_queued:           u8 = MAX_FRAMES_QUEUED,
+	pub frames_queued:           u8 = if CENTOS7_CORE { 1 } else { MAX_FRAMES_QUEUED },
 	/// What draws the windows, from the next start (`crate::gpu::options`).
 	pub renderer:                Renderer,
 	/// The windows draw with OpenGL (ES) rather than Vulkan from the next

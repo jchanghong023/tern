@@ -250,16 +250,19 @@ pub(crate) use lsp::request_format;
 pub(in crate::view) use lsp::supports as supports_lsp;
 use notes::*;
 pub use notes::{new_note, note_undo_pending, reopen_last_note, seeded_note};
-pub(in crate::view) use opening::open_link;
 pub(super) use opening::open_source;
 use opening::*;
 #[cfg(native)]
 pub use opening::{Held, open_held};
+pub(in crate::view) use opening::{
+	RoutedOpen, open_link, open_resolved, open_resolved_in_background, route_open,
+};
 pub use opening::{associations, goto, moved, open, open_files, open_from, removed};
 use paste::*;
 pub use paste::{paste_markdown_image, pasted_markdown, takes_markdown};
 #[cfg(desktop)]
 pub(crate) use paths::resolve_job;
+pub(in crate::view) use paths::resolve_job_from;
 pub(super) use paths::{HubPath, linked_file};
 pub use paths::{file_url, link_path, pane_dir};
 pub(crate) use paths::{normalize, resolve, resolve_at};

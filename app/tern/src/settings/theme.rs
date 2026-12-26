@@ -128,7 +128,7 @@ pub struct CursorSettings {
 	/// they let go); off, the default, it always shows.
 	pub programs:     bool,
 	/// It blinks (in terminals, as programs ask); off, it holds steady.
-	pub blink:        bool = true,
+	pub blink:        bool = !super::CENTOS7_CORE,
 	/// The blink fades out and back in instead of switching.
 	pub smooth_blink: bool,
 	/// How long it glides to a new place (ms,

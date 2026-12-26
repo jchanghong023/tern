@@ -10,7 +10,7 @@ use stencil_kit::ToastLevel;
 use super::{ExplorerClipboard, backend::OpFinished, model::EntryItem};
 use crate::{
 	session::{
-		file::{FileRef, Open, Where},
+		file::{FileRef, Where},
 		hosts::{self, HostId},
 	},
 	view::{Tern, file},
@@ -97,28 +97,23 @@ pub fn go_up(app: &mut Tern, pane_id: u64) {
 }
 
 /// Activates an entry: enters folders, opens files as a Tern File block
-/// (or SQLite/Board/Notebook block via `file::open_from`!).
+/// (or a specialized viewer).
 pub fn activate_entry(app: &mut Tern, pane_id: u64, entry: &EntryItem, beside: bool) {
 	if entry.is_dir() {
 		navigate(app, pane_id, entry.path.clone());
 		return;
 	}
-	let host = hosts::host_of(pane_id);
 	let how = if beside {
 		Where::Beside
 	} else {
 		Where::Default
 	};
-	file::open_from(
-		app,
-		Open::new(FileRef { host, path: entry.path.clone() }, how),
-		crate::plugins::Origin::Files,
-	);
+	open_file(app, pane_id, entry.path.clone(), how);
 }
 
 /// Opens a file path in a Tern File block with explicit placement.
-pub fn open_file(app: &mut Tern, host: HostId, path: PathBuf, how: Where) {
-	file::open_from(app, Open::new(FileRef { host, path }, how), crate::plugins::Origin::Files);
+pub fn open_file(app: &mut Tern, pane_id: u64, path: PathBuf, how: Where) {
+	crate::view::files::open_in_explorer(app, pane_id, path, how);
 }
 
 /// Opens a new terminal shell pane in `dir` beside the Files block.

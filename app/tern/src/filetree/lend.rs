@@ -54,10 +54,17 @@ pub struct Lend {
 	/// The repository's status read last supplied
 	/// ([`stencil_git::repo::StatusRead::count`]); `None` before one.
 	supplied: Option<u64>,
-	/// The last match of a root's repository among [`Self::shown`]: the
-	/// repository as the engine spelled it, the shown places then, and the
-	/// one that is the same directory.
-	matched:  Option<(PathBuf, Vec<Place>, Option<Place>)>,
+	/// The last lookup of the engine's root among the shown places.
+	#[cfg(native)]
+	matched:  Option<Match>,
+}
+
+#[cfg(native)]
+struct Match {
+	repo:    PathBuf,
+	shown:   Vec<Place>,
+	found:   Option<Place>,
+	pending: Option<flume::Receiver<Option<Place>>>,
 }
 
 /// Names the repositories on screen in the git views and the Files pane's
@@ -191,12 +198,20 @@ pub fn sync(session: &mut Session) {
 #[cfg(native)]
 fn target(session: &mut Session) -> Option<(PathBuf, Place)> {
 	let files = &mut session.files;
-	if !hosts::runs_git_here(hosts::LOCAL) || !files.backend_shown(hosts::LOCAL) {
+	let repo = if hosts::runs_git_here(hosts::LOCAL) && files.backend_shown(hosts::LOCAL) {
+		files
+			.root()
+			.filter(|r| r.opened)
+			.and_then(|r| r.repo.clone())
+	} else {
+		None
+	};
+	let Some(repo) = repo else {
+		files.lend.matched = None;
 		return None;
-	}
-	let root = files.root().filter(|r| r.opened)?;
-	let repo = root.repo.clone()?;
-	let place = matching(&mut files.lend, &repo)?;
+	};
+	let wake = session.waker_for(crate::view::services::Capability::FileTree);
+	let place = matching(&mut session.files.lend, &repo, || wake)?;
 	session.repos.get(&place).filter(|r| r.ready)?;
 	Some((repo, place))
 }
@@ -205,27 +220,70 @@ fn target(session: &mut Session) -> Option<(PathBuf, Place)> {
 /// root or another: `/tmp` and `/private/tmp`), matched again only when
 /// either side changed.
 #[cfg(native)]
-fn matching(lend: &mut Lend, repo: &Path) -> Option<Place> {
-	if let Some((at, shown, found)) = &lend.matched
-		&& at == repo
-		&& *shown == lend.shown
+fn matching(
+	lend: &mut Lend,
+	repo: &Path,
+	wake: impl FnOnce() -> stencil_thread::Wake,
+) -> Option<Place> {
+	if let Some(matched) = &mut lend.matched
+		&& matched.repo == repo
+		&& matched.shown == lend.shown
 	{
-		return found.clone();
+		if let Some(rx) = &matched.pending {
+			match rx.try_recv() {
+				Ok(found) => {
+					matched.found = found;
+					matched.pending = None;
+				},
+				Err(flume::TryRecvError::Disconnected) => matched.pending = None,
+				Err(flume::TryRecvError::Empty) => {},
+			}
+		}
+		return matched.found.clone();
 	}
-	let local = || {
-		lend
-			.shown
-			.iter()
-			.filter(|p| p.host == stencil_git::repos::LOCAL)
+	let local = lend
+		.shown
+		.iter()
+		.filter(|p| p.host == stencil_git::repos::LOCAL);
+	let found = local.clone().find(|p| p.root == repo).cloned();
+	let pending = if found.is_none() {
+		let places: Vec<_> = local.cloned().collect();
+		if places.is_empty() {
+			None
+		} else {
+			let path = repo.to_path_buf();
+			let wake = wake();
+			let (tx, rx) = flume::bounded(1);
+			match stencil_thread::blocking::run(stencil_thread::Qos::User, move || {
+				if !tx.is_disconnected() && tx.send(match_alias(&path, places)).is_ok() {
+					wake.wake();
+				}
+			}) {
+				Ok(()) => Some(rx),
+				Err(error) => {
+					tracing::warn!(%error, "cannot start Files repository alias lookup");
+					None
+				},
+			}
+		}
+	} else {
+		None
 	};
-	let found = local().find(|p| p.root == repo).cloned().or_else(|| {
-		let real = std::fs::canonicalize(repo).ok()?;
-		local()
-			.find(|p| std::fs::canonicalize(&p.root).is_ok_and(|r| r == real))
-			.cloned()
+	lend.matched = Some(Match {
+		repo: repo.to_path_buf(),
+		shown: lend.shown.clone(),
+		found: found.clone(),
+		pending,
 	});
-	lend.matched = Some((repo.to_path_buf(), lend.shown.clone(), found.clone()));
 	found
+}
+
+#[cfg(native)]
+fn match_alias(repo: &Path, places: Vec<Place>) -> Option<Place> {
+	let real = std::fs::canonicalize(repo).ok()?;
+	places
+		.into_iter()
+		.find(|p| std::fs::canonicalize(&p.root).is_ok_and(|r| r == real))
 }
 
 #[cfg(all(test, native))]
@@ -247,8 +305,24 @@ mod tests {
 		#[cfg(not(unix))]
 		let link = repo.clone();
 		let mut lend = Lend { shown: vec![Place::local(repo.clone())], ..Lend::default() };
-		assert_eq!(matching(&mut lend, &link), Some(Place::local(repo.clone())));
+		let (tx, rx) = flume::bounded(1);
+		assert_eq!(matching(&mut lend, &link, || stencil_thread::Wake::Channel(tx)), {
+			// An exact spelling is available immediately, unlike an alias.
+			(link == repo).then(|| Place::local(repo.clone()))
+		});
+		if link != repo {
+			rx.recv_timeout(std::time::Duration::from_secs(5))
+				.expect("alias lookup answers");
+			assert_eq!(
+				matching(&mut lend, &link, || unreachable!()),
+				Some(Place::local(repo.clone()))
+			);
+		}
 		lend.shown = vec![Place::new(1, repo.clone())];
-		assert_eq!(matching(&mut lend, &repo), None, "another host's checkout is not this one");
+		assert_eq!(
+			matching(&mut lend, &repo, || unreachable!()),
+			None,
+			"another host's checkout is not this one"
+		);
 	}
 }

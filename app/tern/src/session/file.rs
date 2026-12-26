@@ -825,6 +825,27 @@ impl Session {
 		}
 	}
 
+	/// Gives a file its own tab without selecting it or changing the pane
+	/// that was active while the file was being identified.
+	pub(crate) fn open_file_in_background(&mut self, file: &FileRef, space: u64) -> Option<Opened> {
+		self.host(file.host)?;
+		let space = self
+			.space_of(space)
+			.filter(|space| hosts::host_of(space.id) == file.host)
+			.or_else(|| {
+				self
+					.spaces
+					.iter()
+					.find(|space| hosts::host_of(space.id) == file.host)
+			})?
+			.id;
+		let pane = self.add_file_block(file.clone(), self.settings.files.markdown_rendered, false);
+		let tab = self.id_on(file.host);
+		self.push_tab(crate::session::Tab::alone(tab, space, pane));
+		self.touch();
+		Some(Opened { id: pane, fresh: true })
+	}
+
 	/// Opens `open.file` per `open.how` (see [`Where`]); `None` when the
 	/// file's host is not attached.
 	pub fn open_file(&mut self, open: &Open) -> Option<Opened> {
