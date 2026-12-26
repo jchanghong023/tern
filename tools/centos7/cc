@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=${CENTOS7_CACHE:?set CENTOS7_CACHE}/sysroot
+[[ $root == /* && -f $root/.rpm-lock-sha256 ]] || {
+    printf 'centos7 cc: run tools/centos7/setup.sh with an absolute CENTOS7_CACHE first\n' >&2
+    exit 1
+}
+
+unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH LIBRARY_PATH COMPILER_PATH GCC_EXEC_PREFIX
+exec /usr/bin/clang --no-default-config --target=x86_64-unknown-linux-gnu --sysroot="$root" \
+    --gcc-install-dir="$root/usr/lib/gcc/x86_64-redhat-linux/4.8.5" -march=x86-64 \
+    "$@" --ld-path=/usr/bin/ld

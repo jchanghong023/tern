@@ -1,0 +1,26 @@
+# Package rows: type, package, URL, SHA-256, SPDX license, exact archive library basenames.
+# Notice rows: type, package, URL, SHA-256. Other notices come from the respective package archives.
+package	mesalib	https://conda.anaconda.org/conda-forge/linux-64/mesalib-25.0.5-h57bcd07_2.conda	b2c88c95088db3dd3048242a48e957cf53ac852047ebaafc3a822bd083ad9858	MIT	libvulkan_lvp.so
+package	libllvm20	https://conda.anaconda.org/conda-forge/linux-64/libllvm20-20.1.8-hecd9e04_0.conda	a6fddc510de09075f2b77735c64c7b9334cf5a26900da351779b275d9f9e55e1	Apache-2.0 WITH LLVM-exception	libLLVM.so.20.1
+package	libxml2	https://conda.anaconda.org/conda-forge/linux-64/libxml2-2.13.9-h2cb61b6_0.conda	87ba9b4620cbc7e66a67da5008476c81e8218c3affba26a520b6dcd468c80173	MIT	libxml2.so.2 libxml2.so.2.13.9
+package	zstd	https://conda.anaconda.org/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_7.conda	47d682b9f6d6ec9eb1a6e6c3e75ea6273e899e78fb7fc59f81d39745009fbc60	BSD-3-Clause	libzstd.so.1 libzstd.so.1.5.7
+package	libgcc	https://conda.anaconda.org/conda-forge/linux-64/libgcc-16.2.0-ha9f2e26_10.conda	33ebbb8512f7df4586553b20f8b3639cb7c317eff04f77157a24d5c5d9b7f108	GPL-3.0-only WITH GCC-exception-3.1	libgcc_s.so.1
+package	libstdcxx	https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-16.2.0-h934c35e_10.conda	e1f2d7ab4cbb175629a609b0386d20db4ef0b7da3dcf2775c130fd0a994ddb44	GPL-3.0-only WITH GCC-exception-3.1	libstdc++.so.6 libstdc++.so.6.0.36
+package	libzlib	https://conda.anaconda.org/conda-forge/linux-64/libzlib-1.3.2-hc0fcb76_4.conda	0b0ff174da9faea7d76cbb844cc6bc566a1bb2ab7a03d1d4d2959ea984d247c3	Zlib	libz.so.1 libz.so.1.3.2
+package	libdrm	https://conda.anaconda.org/conda-forge/linux-64/libdrm-2.4.134-h7cc23a3_0.conda	670145ee5beb3babe4cf9870bd41a228542cc8df78a08c3c08f29cae8b6e57df	MIT	libdrm.so.2 libdrm.so.2.134.0
+package	libexpat	https://conda.anaconda.org/conda-forge/linux-64/libexpat-2.11.0-hd2095e1_0.conda	f81a13d80aa62aa6cba1ab54cce5262eea4f2a05979a0c35d0fe979f0ea94600	MIT	libexpat.so.1 libexpat.so.1.14.0
+package	libxcb	https://conda.anaconda.org/conda-forge/linux-64/libxcb-1.17.0-hb83e432_3.conda	38021f35547021762c04860d1c9f2d3186b83e090e5f1773216045de06cf10cc	MIT	libxcb.so.1 libxcb.so.1.1.0 libxcb-dri3.so.0 libxcb-dri3.so.0.1.0 libxcb-present.so.0 libxcb-present.so.0.0.0 libxcb-randr.so.0 libxcb-randr.so.0.1.0 libxcb-shm.so.0 libxcb-shm.so.0.0.0 libxcb-sync.so.1 libxcb-sync.so.1.0.0 libxcb-xfixes.so.0 libxcb-xfixes.so.0.0.0
+package	libiconv	https://conda.anaconda.org/conda-forge/linux-64/libiconv-1.18-h0cb94f2_3.conda	f943117edb9cd4d9c61cc972eee5a34291dc55ea7a6e9e38da104995841cbcb6	LGPL-2.1-only	libiconv.so.2 libiconv.so.2.7.0
+package	liblzma	https://conda.anaconda.org/conda-forge/linux-64/liblzma-5.8.5-h7cc23a3_0.conda	1c8eed71afb44eb91bb021853327bf9ae32d42087cb099a2af129000b1cebabb	0BSD	liblzma.so.5
+package	xorg-libx11	https://conda.anaconda.org/conda-forge/linux-64/xorg-libx11-1.8.14-hb83e432_0.conda	1815dc9900bf3a4678caeb343bccbbc74cd5e5a5ff3f6e0a2c01c5e19cd9d30b	MIT	libX11-xcb.so.1 libX11-xcb.so.1.0.0
+package	xorg-libxshmfence	https://conda.anaconda.org/conda-forge/linux-64/xorg-libxshmfence-1.3.3-h9a0b17f_1.conda	3e012d65093c32bd42c8e51e8e264417c5a0b64b3b7390d77425f97e253625bb	MIT	libxshmfence.so.1 libxshmfence.so.1.0.0
+package	xorg-libxau	https://conda.anaconda.org/conda-forge/linux-64/xorg-libxau-1.0.12-h7cc23a3_2.conda	3ec065b94554dc48a4ca582a960a5484bc166b26e83ce0954653e08d17e8bd53	MIT	libXau.so.6 libXau.so.6.0.0
+package	xorg-libxdmcp	https://conda.anaconda.org/conda-forge/linux-64/xorg-libxdmcp-1.1.5-h7cc23a3_2.conda	8a095df9bc1d2e50f2504ce8858a047ae29ea634aad6cc0b43298c63361da6d9	MIT	libXdmcp.so.6 libXdmcp.so.6.0.0
+package	spirv-tools	https://conda.anaconda.org/conda-forge/linux-64/spirv-tools-2025.4-hb700be7_0.conda	aa0f0fc41646ef5a825d5725a2d06659df1c1084f15155936319e1909ac9cd16	Apache-2.0	libSPIRV-Tools.so
+notice	libgcc	https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-16.2.0/COPYING3	8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903
+notice	libgcc	https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-16.2.0/COPYING.RUNTIME	9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74
+notice	libstdcxx	https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-16.2.0/COPYING3	8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903
+notice	libstdcxx	https://raw.githubusercontent.com/gcc-mirror/gcc/releases/gcc-16.2.0/COPYING.RUNTIME	9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74
+notice	libllvm20	https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-20.1.8/llvm/LICENSE.TXT	8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee
+notice	libxml2	https://raw.githubusercontent.com/GNOME/libxml2/v2.13.9/Copyright	c99aae1afe013e50b8b3701e089222b351258043c3025b64053a233fd25b4be7
+notice	spirv-tools	https://raw.githubusercontent.com/KhronosGroup/SPIRV-Tools/v2025.4/LICENSE	cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30

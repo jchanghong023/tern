@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+headers=${CENTOS7_CACHE:?set CENTOS7_CACHE}/cxx/include
+exec "$(dirname -- "$0")/cc" --driver-mode=g++ \
+    -nostdinc++ -isystem "$headers" -isystem "$headers/x86_64-redhat-linux" -isystem "$headers/backward" \
+    -L"${CENTOS7_LINK_DIR:?invoke tools/centos7/build.sh}" "$@"

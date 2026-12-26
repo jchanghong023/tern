@@ -1,0 +1,19 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# Build and verify an unofficial offline CentOS 7 x86_64 bundle on Ubuntu, without Docker.
+package-centos7:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd -- {{ quote(justfile_directory() + "/../..") }}
+    TERN_VERSION=$(awk '/^## [0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$/ { print $2; exit }' app/tern/CHANGELOG.md)
+    CENTOS7_CACHE=$(realpath -m -- "${CENTOS7_CACHE:-$HOME/centos7-compat/tern-cache}")
+    export TERN_VERSION="${TERN_VERSION:?no release version in app/tern/CHANGELOG.md}" CENTOS7_CACHE
+
+    mkdir -p -- target "$CENTOS7_CACHE"
+    # Serialize both the checkout's outputs and a cache shared across checkouts.
+    exec 8>target/.package-centos7.lock 9>"$CENTOS7_CACHE/.pipeline.lock"
+    flock 8
+    flock 9
+    for step in setup driver loader build package; do
+        bash "tools/centos7/$step.sh"
+    done

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=${CENTOS7_CACHE:?set CENTOS7_CACHE}/sysroot
+export PKG_CONFIG_SYSROOT_DIR="$root"
+export PKG_CONFIG_LIBDIR="$root/usr/lib64/pkgconfig:$root/usr/share/pkgconfig"
+unset PKG_CONFIG_PATH PKG_CONFIG_SYSTEM_LIBRARY_PATH PKG_CONFIG_SYSTEM_INCLUDE_PATH
+exec /usr/bin/pkg-config "$@"
