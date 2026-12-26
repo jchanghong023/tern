@@ -11,9 +11,6 @@ pub fn poll(app: &mut Tern) {
 	web::land(app);
 	wiki::poll(app);
 	let now = app.ui.now;
-	for ticket in app.files.lsp_queries.borrow_mut().canceled.drain(..) {
-		app.files.client.lsp_cancel(ticket);
-	}
 	let events: Vec<FileEvent> = app.files.client.poll().collect();
 	let mut render = poll_io(app);
 	if events.is_empty() && !render {
@@ -690,12 +687,6 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			}
 			true
 		},
-		FileEvent::LspQueryResponse { ticket, ok, payload_json } => {
-			if let Some(result) = app.files.lsp_queries.borrow_mut().pending.get_mut(&ticket) {
-				*result = Some((ok, payload_json));
-			}
-			true
-		},
 		FileEvent::LspResponse { ticket, ok, payload_json } => {
 			lsp::on_response(app, ticket, ok, payload_json)
 		},
@@ -706,8 +697,8 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			}
 			true
 		},
-		FileEvent::LspStatus { doc, server, language, workspace, status, capabilities } => {
-			lsp::on_status(app, doc, server, language, workspace, status, capabilities)
+		FileEvent::LspStatus { doc, status, capabilities, .. } => {
+			lsp::on_status(app, doc, status, capabilities)
 		},
 	}
 }

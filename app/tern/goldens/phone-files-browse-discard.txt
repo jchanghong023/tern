@@ -9,6 +9,7 @@ files fixture git
 ready
 files page
 click .fb-seg button[data-m=changed]
+git wait
 wait 400
 touch down 1 340 380
 touch move 1 40 380 steps 8

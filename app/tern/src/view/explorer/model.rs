@@ -13,7 +13,6 @@ use stencil_files::{
 	listing::{Flags, Kind as EntryKind},
 	model::{NodeIx, Tree},
 	sort as natural_sort,
-	status::Status as GitStatus,
 };
 use stencil_filetype::{Class, FileType};
 use stencil_i18n::tr;
@@ -48,8 +47,6 @@ pub struct EntryItem {
 	pub mtime:      i64,
 	/// POSIX permission mode bits (`0` when unavailable).
 	pub mode:       u32,
-	/// Git working-tree status (own for files, aggregate for folders).
-	pub status:     GitStatus,
 	/// Whether `size`/`mtime`/`mode` came from stat metadata.
 	pub has_meta:   bool,
 	/// Human-readable Finder-style kind label (e.g. `"Rust Source"`, `"PNG
@@ -99,11 +96,6 @@ impl EntryItem {
 		let size = tree.size(ix);
 		let mtime = tree.mtime(ix);
 		let mode = tree.mode(ix);
-		let status = if kind.is_dir() {
-			tree.aggregate(ix)
-		} else {
-			tree.status(ix)
-		};
 		let path = stencil_files::proto::join(root, &rel);
 		let exec = flags.has(Flags::EXEC);
 		let (kind_label, kind_group, file_type) = classify_kind(&raw, kind, exec);
@@ -119,7 +111,6 @@ impl EntryItem {
 			size,
 			mtime,
 			mode,
-			status,
 			has_meta,
 			kind_label,
 			kind_group,
@@ -204,16 +195,6 @@ pub fn classify_kind(
 	}
 }
 
-pub(super) fn status_label(value: GitStatus) -> Cow<'static, str> {
-	match value {
-		GitStatus::Modified => tr!("files_carly.explorer.modified"),
-		GitStatus::Staged => tr!("files_carly.explorer.staged"),
-		GitStatus::Untracked => tr!("files_carly.explorer.untracked"),
-		GitStatus::Conflicted => tr!("files_carly.explorer.conflicted"),
-		GitStatus::Clean => tr!("files_carly.explorer.clean"),
-	}
-}
-
 /// Sorts `items` according to `sort`, `descending`, and `folders_first`.
 pub fn sort_entries(items: &mut [EntryItem], sort: SortKey, descending: bool, folders_first: bool) {
 	items.sort_by(|a, b| {
@@ -229,7 +210,6 @@ pub fn sort_entries(items: &mut [EntryItem], sort: SortKey, descending: bool, fo
 			SortKey::Modified => a.mtime.cmp(&b.mtime),
 			SortKey::Size => a.size.cmp(&b.size),
 			SortKey::Kind => a.kind_label.cmp(b.kind_label),
-			SortKey::Status => status_rank(a.status).cmp(&status_rank(b.status)),
 		};
 		let ord = if descending {
 			primary.reverse()
@@ -242,17 +222,6 @@ pub fn sort_entries(items: &mut [EntryItem], sort: SortKey, descending: bool, fo
 			natural_sort::order(a.is_dir(), &a.raw, b.is_dir(), &b.raw)
 		}
 	});
-}
-
-/// Sort rank for git statuses (most urgent first when ascending).
-const fn status_rank(s: GitStatus) -> u8 {
-	match s {
-		GitStatus::Conflicted => 0,
-		GitStatus::Modified => 1,
-		GitStatus::Staged => 2,
-		GitStatus::Untracked => 3,
-		GitStatus::Clean => 4,
-	}
 }
 
 /// A grouped slice of indices into the sorted entries list.
@@ -275,7 +244,6 @@ pub fn group_entries(entries: &[EntryItem], group: GroupBy, now_secs: i64) -> Ve
 			GroupBy::None => (0, ""),
 			GroupBy::Kind => (u8::from(!item.is_dir()), item.kind_group),
 			GroupBy::Date => (date_bucket(item.mtime, item.has_meta, now_secs), ""),
-			GroupBy::Status => (status_rank(item.status), ""),
 		};
 		if let Some(slot) = groups
 			.iter_mut()
@@ -294,7 +262,6 @@ pub fn group_entries(entries: &[EntryItem], group: GroupBy, now_secs: i64) -> Ve
 				GroupBy::None => Cow::Borrowed(""),
 				GroupBy::Kind => kind_group_label(label),
 				GroupBy::Date => date_label(rank),
-				GroupBy::Status => status_label(entries[indices[0]].status),
 			};
 			EntryGroup { title: title.into_owned(), indices }
 		})
@@ -421,17 +388,6 @@ pub fn format_mode(mode: u32, is_dir: bool, is_link: bool) -> String {
 	out
 }
 
-/// Short git status badge text and CSS tone class.
-pub const fn git_badge(status: GitStatus) -> Option<(&'static str, &'static str)> {
-	match status {
-		GitStatus::Clean => None,
-		GitStatus::Modified => Some(("M", "st-mod")),
-		GitStatus::Staged => Some(("A", "st-stg")),
-		GitStatus::Untracked => Some(("U", "st-unt")),
-		GitStatus::Conflicted => Some(("!", "st-con")),
-	}
-}
-
 /// One segment of the breadcrumb bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Crumb {
@@ -538,7 +494,6 @@ mod tests {
 			size,
 			mtime,
 			mode: 0o644,
-			status: GitStatus::Clean,
 			has_meta: true,
 			kind_label: if dir { "Folder" } else { "Rust Source" },
 			kind_group: if dir { "Folders" } else { "Source Code" },
@@ -573,7 +528,6 @@ mod tests {
 			size:       0,
 			mtime:      0,
 			mode:       0,
-			status:     GitStatus::Clean,
 			has_meta:   false,
 			kind_label: "Folder",
 			kind_group: "Folders",

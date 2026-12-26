@@ -445,7 +445,8 @@ pub use instance::single_instance;
 pub use ios::{Host, Proxy, RowKey};
 #[cfg(target_os = "linux")]
 pub use linux::{
-	GpuDisplay, GpuSurface, Host, Proxy, Window, gpu_display, on_presentation_error, select_display,
+	Centos7Mode, GpuDisplay, GpuSurface, Host, Proxy, Window, gpu_display, on_presentation_error,
+	select_display,
 };
 #[cfg(feature = "locale")]
 pub use locale::{NumberFormat, hour12, number_format, preferred_languages};

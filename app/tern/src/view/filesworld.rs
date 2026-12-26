@@ -376,7 +376,7 @@ fn rows(app: &mut Tern, op: RowOp, paths: &[String]) -> Result<Settle<Tern>, Str
 			let mut at = rel.as_bytes();
 			loop {
 				root.restore.insert(at.to_vec());
-				at = stencil_files::status::parent(at);
+				at = stencil_files::proto::parent(at);
 				if at.is_empty() {
 					break;
 				}
@@ -476,9 +476,9 @@ fn model(app: &mut Tern, n: usize) -> Result<(), String> {
 	Ok(())
 }
 
-/// [`settled`], and the repository the phone's page follows read.
+/// [`settled`], and the repository lookup used by the phone's Git buttons.
 fn page_settled(app: &Tern) -> bool {
-	settled(app) && super::git::focused_settled(app)
+	settled(app) && super::git::focused_discovered(app)
 }
 
 /// Moves the focused block to fixture root `dir` (built as `name`) and
@@ -752,7 +752,6 @@ impl Tern {
 				"query": f.query, "matches": f.total, "indexed": f.indexed, "done": f.done, "ms": f.ms,
 				"applyMs": self.tree.apply_ms,
 			})),
-			"status": { "runs": root.status.0, "lastMs": root.status.1 },
 			"pending": files.busy(),
 			"live": root.live,
 			"rows": files::items(self).map(|items| {
@@ -765,7 +764,7 @@ impl Tern {
 					"scroll": self.ui.node(body).scroll[1],
 				})
 			}),
-			"mem": { "nodes": nodes, "names": names, "kids": kids, "status": root.tree.statuses().bytes() },
+			"mem": { "nodes": nodes, "names": names, "kids": kids },
 			"undo": { "depth": files.undo.len(), "redo": files.redo.len() },
 			"events": files.counts.0,
 			"relists": files.counts.1,

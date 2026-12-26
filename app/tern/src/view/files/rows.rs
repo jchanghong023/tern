@@ -14,7 +14,6 @@
 //!                       the stem cut short with an ellipsis so the extension shows
 //!   span.ft-meta        huge-folder count, "Empty", "No permission", errors
 //!   span.ft-here > svg  you-are-here marker (the focused block's directory)
-//!   span.ft-st          git status dot
 //!   span.ft-dot         open in a block (dirty: strong)
 //! ```
 //!
@@ -35,7 +34,6 @@ use stencil_files::{
 	matcher::PathMatcher,
 	model::{Flat, Load, NodeIx, Row, Splice, Tree, View},
 	proto::listing_error_message,
-	status::Status,
 };
 use stencil_icons::{Entry, Icon};
 use stencil_kit::{
@@ -346,11 +344,6 @@ impl Fill<'_> {
 		let open = dir && tree.is_open(tail);
 		let expanded = dir.then_some(if open { "true" } else { "false" });
 		let ignored = tree.flags(r.node).has(Flags::IGNORED);
-		let status = if dir {
-			tree.aggregate(tail)
-		} else {
-			tree.status(tail)
-		};
 		let (pos, size) = self.sets.of(tree, self.view, r.node);
 		doc.memo::<super::drag::RowDropTarget, _>(node, (tree.generation(), r), |doc, node| {
 			let parent = if dir { tail } else { tree.parent(r.node) };
@@ -413,10 +406,6 @@ impl Fill<'_> {
 		if dir {
 			aria.push_str(", folder");
 		}
-		if status != Status::Clean {
-			aria.push_str(", ");
-			aria.push_str(&status.localized_word());
-		}
 		if ignored {
 			aria.push_str(", ignored");
 		}
@@ -434,8 +423,6 @@ impl Fill<'_> {
 				class:here={here} class:here-in={here_in}
 				class:opened={opened.is_some()} class:dirty={opened == Some(true)} class:cur={cur}
 				class:hit={hit} class:dim={self.filter.is_some() && !hit}
-				class:s-new={status == Status::Untracked} class:s-stg={status == Status::Staged}
-				class:s-mod={status == Status::Modified} class:s-bad={status == Status::Conflicted}
 				tabindex={if cursor { "0" } else { "-1" }}
 				aria-label={aria} aria-level={u32::from(r.depth) + 1}
 				aria-posinset={pos} aria-setsize={size}
@@ -452,7 +439,6 @@ impl Fill<'_> {
 					title={stencil_i18n::tr!("files_carly.files_rows.the_focused_block_s_directory")}>
 					<i:terminal/>
 				</span>
-				<span class="ft-st" aria-hidden="true"/>
 				<span class="ft-dot" aria-hidden="true"/>
 			</div>
 		);

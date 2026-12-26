@@ -1381,29 +1381,8 @@ impl RepoSession {
 		self.read
 	}
 
-	/// The working tree as [`stencil_vcs::git::GitRepo::status`] reports it,
-	/// from the latest snapshot: what the Files pane shows of a repository
-	/// whose status runs it lends here. This read lists every untracked file
-	/// (where `git status` alone collapses a wholly untracked folder, so the
-	/// untracked count may be higher) and a rename as one path.
-	pub fn worktree_status(&self) -> stencil_vcs::WorktreeStatus {
-		let entries = self
-			.snap
-			.working
-			.files
-			.iter()
-			.map(|f| stencil_vcs::PathStatus {
-				path:   f.path.clone().into_bytes(),
-				status: file_status(f),
-				dir:    false,
-			})
-			.collect();
-		stencil_vcs::WorktreeStatus { summary: self.worktree_summary(), entries }
-	}
-
-	/// The branch and change counts of [`Self::worktree_status`], without
-	/// listing the files: what the pane headers show of a repository a git
-	/// view keeps reading.
+	/// The branch and change counts from the latest status read: what the
+	/// pane headers show of a repository a Git view keeps reading.
 	pub fn worktree_summary(&self) -> stencil_vcs::WorktreeSummary {
 		use stencil_vcs::{FileStatus, WorktreeSummary};
 
@@ -2917,9 +2896,7 @@ mod tests {
 	}
 
 	#[test]
-	fn the_working_tree_reads_as_git_status_counts_it_and_every_read_counts() {
-		use stencil_vcs::FileStatus;
-
+	fn worktree_summary_counts_each_side_and_tracks_the_current_branch() {
 		use crate::model::{Branch, Head};
 
 		let script = Script::default();
@@ -2947,11 +2924,10 @@ mod tests {
 			side("clash.rs", Some(Change::Conflicted), Some(Change::Conflicted)),
 		];
 		script.answer(&mut s, 2, status(files.clone()));
-		// The same status again still counts: the Files pane's ask waits on it.
+		// An unchanged status still counts as a fresh read for pane headers.
 		script.answer(&mut s, 3, status(files));
 		assert_eq!(s.status_read().count, 3);
-		let read = s.worktree_status();
-		let sum = &read.summary;
+		let sum = s.worktree_summary();
 		assert_eq!(
 			(sum.branch.as_deref(), sum.commit.as_deref(), sum.upstream.as_deref()),
 			(Some("main"), Some("abc"), Some("origin/main"))
@@ -2962,17 +2938,6 @@ mod tests {
 			(2, 1, 1, 1),
 			"each side of a change counts once; a conflict on neither"
 		);
-		let statuses: Vec<_> = read
-			.entries
-			.iter()
-			.map(|e| (String::from_utf8_lossy(&e.path).into_owned(), e.status))
-			.collect();
-		assert_eq!(statuses, vec![
-			("both.rs".to_owned(), FileStatus::Modified),
-			("staged.rs".to_owned(), FileStatus::Staged),
-			("new.txt".to_owned(), FileStatus::Untracked),
-			("clash.rs".to_owned(), FileStatus::Conflicted),
-		]);
 	}
 
 	/// A worktree edit of `path`, its content stamped `stamp`.

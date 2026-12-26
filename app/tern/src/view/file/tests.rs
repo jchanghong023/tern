@@ -16,38 +16,6 @@ use crate::{
 	settings::Settings,
 };
 
-#[cfg(desktop)]
-#[test]
-fn dropping_a_path_query_cancels_its_outstanding_rpc() {
-	let dir = tempfile::tempdir().unwrap();
-	let root = dir.path();
-	std::fs::write(root.join("Cargo.toml"), "").unwrap();
-	let file = root.join("query.rs");
-	std::fs::write(&file, "fn main() {}").unwrap();
-	let hub = hub();
-	let mut app = Tern::new(Session::new(Settings::default(), root.to_owned(), true));
-	app.files.client.in_process(LOCAL, &hub);
-	app.files
-		.client
-		.set_lsp_config(crate::files::tests::mock_lsp());
-	let query = app.files.lsp_query(
-		file.display().to_string(),
-		"hover",
-		serde_json::json!({"line":1,"col":1}),
-	);
-	let wait_for = |app: &mut Tern, marker: &str| {
-		let deadline = Instant::now() + Duration::from_secs(5);
-		while !root.join(marker).exists() {
-			assert!(Instant::now() < deadline, "no {marker}");
-			poll(app);
-			thread::sleep(Duration::from_millis(2));
-		}
-	};
-	wait_for(&mut app, "hovering");
-	drop(query);
-	wait_for(&mut app, "canceled");
-}
-
 #[test]
 fn markdown_images_resolve_against_the_file() {
 	let tmp = tempfile::tempdir().expect("a temporary folder");
@@ -1009,54 +977,24 @@ fn plugin_keys_leave_a_files_typing_and_its_editors_own_keys_alone() {
 }
 
 #[test]
-fn language_server_follows_the_focused_source_not_its_neighbours() {
-	use lsp::{Status, focused_server};
-	use stencil_lsp::ServerStatus;
+fn unsolicited_language_server_status_does_not_enable_definition() {
+	use stencil_lsp::{ServerStatus, types::ServerCapabilities};
+
+	use crate::view::commands::Command;
 
 	let dir = tempfile::tempdir().unwrap();
-	let (mut app, left) = window_on(&hub(), dir.path());
-	app.session.set_file_mode(left, Mode::Rendered);
-	assert!(focused_server(&app).is_none());
-	app.session.set_file_mode(left, Mode::Source);
-	let doc = app.files.doc_of_block(left).unwrap().id;
+	let (mut app, block) = window_on(&hub(), dir.path());
+	app.session.set_file_mode(block, Mode::Source);
+	app.render();
+	let doc = app.files.doc_of_block(block).unwrap().id;
 	lsp::on_status(
 		&mut app,
 		doc,
-		"marksman".into(),
-		"markdown".into(),
-		"/project".into(),
-		ServerStatus::Error("server exited".into()),
-		None,
+		ServerStatus::Ready,
+		Some(ServerCapabilities { definition: true, ..Default::default() }),
 	);
-
-	// Focus moves before the second document is bound. Same language, same
-	// host, but no report for this file yet.
-	let other = FileRef::local(dir.path().join("two.MD"));
-	let right = app
-		.session
-		.open_file(&Open::new(other, Where::Beside))
-		.unwrap()
-		.id;
-	app.session.set_file_mode(right, Mode::Source);
-	let waiting = focused_server(&app).unwrap();
-	assert_eq!((waiting.block, waiting.state, waiting.server), (right, Status::Waiting, None));
-	app.session.focus(left);
-	let failed = focused_server(&app).unwrap();
-	assert_eq!((failed.block, failed.host, failed.language), (left, LOCAL, "markdown"));
-	assert_eq!(
-		(failed.state, failed.server, failed.workspace, failed.error),
-		(Status::Error, Some("marksman"), Some("/project"), Some("server exited"))
-	);
-	app.files.client.disconnect(LOCAL);
-	let disconnected = focused_server(&app).unwrap();
-	assert!(!disconnected.online);
-	assert_eq!((disconnected.state, disconnected.error), (Status::Waiting, None));
-
-	let unsupported = FileRef::local(dir.path().join("plain.txt"));
-	app.session
-		.open_file(&Open::new(unsupported, Where::Replace(left)))
-		.unwrap();
-	assert!(focused_server(&app).is_none());
+	assert!(app.files.lsp.capabilities(doc).is_none());
+	assert!(!Command::LspGoToDefinition.available(&app));
 }
 
 #[test]

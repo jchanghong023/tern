@@ -20,7 +20,7 @@ use tern_icons::Icon;
 
 use super::{
 	ExplorerView,
-	model::{EntryItem, format_mtime, format_size, git_badge, group_entries, sort_entries},
+	model::{EntryItem, format_mtime, format_size, group_entries, sort_entries},
 	thumbs::ThumbSlot,
 	views::{self, DetailAct, Divider, Grip, PaneAct},
 };
@@ -757,7 +757,7 @@ pub(super) fn build_stage_props(
 fn entry_stamp(e: &EntryItem) -> u64 {
 	stencil_hash::hash((
 		(&e.path, e.size, e.mtime, e.mode, e.has_meta),
-		(e.status, e.kind_label, stencil_i18n::revision()),
+		(e.kind_label, stencil_i18n::revision()),
 		(e.is_ignored(), e.is_hidden(), e.is_link()),
 	))
 }
@@ -869,9 +869,6 @@ impl RetainedComponent for TileCard {
 					<span class="ex-tile-ico" aria-hidden="true"><i:{entry.icon}/></span>
 					if entry.is_thumbnailable() {
 						<ThumbSlot props={(entry, false)}/>
-					}
-					if let Some((letter, tone)) = git_badge(entry.status) {
-						<span class={format!("ex-tile-git {tone}")}>{letter}</span>
 					}
 				</div>
 				<div class="ex-tile-lbl">
@@ -1022,8 +1019,6 @@ impl RetainedComponent for ColumnPane {
 						<span class="ex-col-name">{row_data[index].entry.name.clone()}</span>
 						if row_data[index].entry.is_dir() {
 							<span class="ex-col-chev" aria-hidden="true"><i:chev-r/></span>
-						} else if let Some((letter, tone)) = git_badge(row_data[index].entry.status) {
-							<span class={format!("ex-git-b {tone}")}>{letter}</span>
 						}
 					</div>
 				</VirtualList>
@@ -1201,9 +1196,6 @@ impl RetainedComponent for StagePane {
 												}
 												if r.entry.is_link() {
 													<span class="ex-link-tag" title={tr!("files_carly.explorer.symbolic_link")}>"↗"</span>
-												}
-												if let Some((letter, tone)) = git_badge(r.entry.status) {
-													<span class={format!("ex-git-b {tone}")}>{letter}</span>
 												}
 											}
 										</div>

@@ -17,8 +17,7 @@ use super::{
 		StageAct, StagePane, StageProps,
 	},
 	model::{
-		EntryItem, breadcrumbs, format_mode, format_mtime, format_size, git_badge, group_entries,
-		sort_entries,
+		EntryItem, breadcrumbs, format_mode, format_mtime, format_size, group_entries, sort_entries,
 	},
 	ops,
 };
@@ -131,7 +130,6 @@ enum InspMetaData {
 		size:     String,
 		modified: String,
 		perms:    String,
-		git_tone: Option<(String, &'static str)>,
 		path:     String,
 		is_dir:   bool,
 		local:    bool,
@@ -167,7 +165,6 @@ pub(super) struct ExplorerProps {
 	editing_path:     bool,
 	remote_name:      Option<String>,
 	crumbs:           Vec<CrumbData>,
-	branch:           Option<String>,
 
 	// Inspector & Quick Look
 	insp_open:     bool,
@@ -364,12 +361,6 @@ impl RetainedComponent for ExplorerPane {
 										<span class="ex-crumb-lbl">{seg.label.clone()}</span>
 									</button>
 								}
-								if let Some(ref branch) = p.branch {
-									<span class="ex-git-pill" title={tr!("files_carly.explorer.git_branch")}>
-										<span class="ex-git-ico" aria-hidden="true"><i:branch/></span>
-										<span class="ex-git-lbl">{branch.clone()}</span>
-									</span>
-								}
 							</div>
 						</div>
 						<input class="ex-path-in" type="text" placeholder={tr!("files_carly.explorer.enter_path")}
@@ -499,17 +490,13 @@ impl RetainedComponent for ExplorerPane {
 											on:click={DetailAct::Trash}><i:trash/></button>
 									</div>
 								},
-								InspMetaData::Item { kind, size, modified, perms, git_tone, path, is_dir, local } => {
+								InspMetaData::Item { kind, size, modified, perms, path, is_dir, local } => {
 									<div class="ex-kv">
 										<div class="ex-k">{tr!("files_carly.explorer.kind")}</div><div class="ex-v">{kind.as_str()}</div>
 										<div class="ex-k">{tr!("files_carly.explorer.size")}</div><div class="ex-v tab">{size.clone()}</div>
 										<div class="ex-k">{tr!("files_carly.files_menu.sort_modified")}</div><div class="ex-v tab">{modified.clone()}</div>
 										if !perms.is_empty() {
 											<div class="ex-k">{tr!("files_carly.explorer.permissions")}</div><div class="ex-v mono">{perms.clone()}</div>
-										}
-										if let Some((label, tone)) = git_tone {
-											<div class="ex-k">"Git"</div>
-											<div class={format!("ex-v {tone}")}>{label.as_str()}</div>
 										}
 										<div class="ex-k">{tr!("files_carly.explorer.path")}</div><div class="ex-v ex-v-path" title={path.clone()}>{path.clone()}</div>
 									</div>
@@ -1014,11 +1001,6 @@ pub fn sync_pane(app: &mut Tern, pane_id: u64, block: &ExplorerBlock) {
 		.map_or_else(Default::default, |p| {
 			(p.dir.path.display().to_string(), p.dir.path == block.dir)
 		});
-	let repo = app
-		.stage
-		.registered::<ExplorerView>(pane_id)
-		.and_then(|v| v.backend.repo.as_deref().map(Path::to_path_buf));
-
 	let dock = crate::view::phone::on(app);
 	let (show, cleared) = {
 		let Tern { ui, stage, .. } = app;
@@ -1031,14 +1013,6 @@ pub fn sync_pane(app: &mut Tern, pane_id: u64, block: &ExplorerBlock) {
 
 		let rec = view.recursive_search && !view.filter.is_empty();
 		let ql = view.quicklook_open;
-
-		let branch = view
-			.backend
-			.git
-			.as_ref()
-			.and_then(|g| g.branch.as_deref())
-			.filter(|b| !b.is_empty())
-			.map(str::to_owned);
 
 		let filter_count = (!view.filter.is_empty()).then(|| {
 			if view.recursive_search {
@@ -1069,7 +1043,13 @@ pub fn sync_pane(app: &mut Tern, pane_id: u64, block: &ExplorerBlock) {
 			&& (!dock || file.is_some());
 
 		let (insp_head, insp_meta) = if insp {
-			build_inspector(&cx, primary.as_ref(), &selected, &view.visible, repo.as_deref())
+			build_inspector(
+				&cx,
+				primary.as_ref(),
+				&selected,
+				&view.visible,
+				view.backend.repo.is_some(),
+			)
 		} else {
 			(InspHeadData::Empty, InspMetaData::Empty)
 		};
@@ -1157,7 +1137,6 @@ pub fn sync_pane(app: &mut Tern, pane_id: u64, block: &ExplorerBlock) {
 			editing_path: view.editing_path,
 			remote_name,
 			crumbs,
-			branch,
 			insp_open: insp,
 			dock,
 			preview_width: block.preview_width,
@@ -1206,7 +1185,7 @@ fn build_inspector(
 	primary: Option<&EntryItem>,
 	selected: &[&EntryItem],
 	entries: &[EntryItem],
-	repo: Option<&Path>,
+	has_repo: bool,
 ) -> (InspHeadData, InspMetaData) {
 	let multi = selected.len() > 1;
 	if multi {
@@ -1233,8 +1212,6 @@ fn build_inspector(
 		} else {
 			format_size(entry.size)
 		};
-		let git_tone = git_badge(entry.status)
-			.map(|(_, tone)| (super::model::status_label(entry.status).into_owned(), tone));
 		return (
 			InspHeadData::Item {
 				icon:   entry.icon,
@@ -1246,7 +1223,6 @@ fn build_inspector(
 				size,
 				modified: format_mtime(entry.mtime, entry.has_meta, cx.now_secs),
 				perms: format_mode(entry.mode, entry.is_dir(), entry.is_link()),
-				git_tone,
 				path: entry.path.display().to_string(),
 				is_dir: entry.is_dir(),
 				local: hosts::on_this_machine(cx.host),
@@ -1263,9 +1239,9 @@ fn build_inspector(
 			dirs = folder_dirs,
 			files = folder_files
 		),
-		files_size:    format_size(folder_bytes),
-		location:      cx.block.dir.display().to_string(),
-		has_repo:      repo.is_some(),
+		files_size: format_size(folder_bytes),
+		location: cx.block.dir.display().to_string(),
+		has_repo,
 	})
 }
 
@@ -1420,7 +1396,6 @@ fn search_entries(backend: &ExplorerBackend) -> Vec<EntryItem> {
 				size: 0,
 				mtime: 0,
 				mode: 0,
-				status: stencil_files::status::Status::Clean,
 				has_meta: false,
 				kind_label,
 				kind_group,

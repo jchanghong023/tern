@@ -1,32 +1,29 @@
-//! The folder's rows: 56px, the name over one fact, a status letter
-//! chip, a chevron on folders (files-browse-03).
+//! The folder's rows: 56px, the name over one fact, and a chevron on folders.
 //!
 //! ```text
-//! div.fb-row[role=listitem]   (.m/.a/.c/.u: the status tone; .ig ignored;
+//! div.fb-row[role=listitem]   (.ig ignored;
 //!                              .on: the file open in the tab; .pk picked)
 //!   div.fb-slide              what a swipe moves (gesture.rs)
 //!     span.fb-ck              the select check (selecting)
 //!     span.fb-ic              the entry's icon
 //!     span.fb-tx
 //!       span.fb-n             the name (its extension dimmer)
-//!       span.fb-sb            the fact: `+18 −6`, `5 changed · 76 items`, `ignored`
-//!     span.fb-tr              the letter chip (M A D ? !), a folder's ●N, the chevron
+//!       span.fb-sb            the fact: `76 items`, `ignored`
+//!     span.fb-tr              the folder's chevron
 //! ```
 //!
 //! The folder's rows are a virtual list over [`Entry`]s rebuilt when the
-//! tree, the repository's status, the view settings or the page's marks
-//! change; mounted rows refill in place.
+//! tree or view settings change; mounted rows refill in place.
 
-use std::{collections::HashMap, ops::Range};
+use std::ops::Range;
 
 use stencil_files::{
 	kind::FileKind,
 	listing::Flags,
 	model::{Load, NodeIx},
 	proto::listing_error_message,
-	status::Status,
 };
-use stencil_git::{model::Change, repos::Place};
+use stencil_git::model::Change;
 use stencil_icons::{Entry as IconEntry, Icon as FileIcon};
 use stencil_kit::{InlineEditAction, InlineSelection};
 use stencil_ui::{Document, NodeId, RetainedComponent, Tag, ui};
@@ -52,10 +49,6 @@ pub struct Entry {
 	pub ignored: bool,
 	/// Executable.
 	pub exec:    bool,
-	/// Its status (a folder's: the strongest under it).
-	pub status:  Status,
-	/// The letter chip: the letter and its tone.
-	pub chip:    Option<(&'static str, &'static str)>,
 	/// The line under the name.
 	pub fact:    Fact,
 }
@@ -63,77 +56,14 @@ pub struct Entry {
 /// What a row's fact line says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fact {
-	/// A folder: its changed files and its entries, once listed.
-	Folder {
-		/// Changed files under it.
-		changed: usize,
-		/// Entries in it, once listed.
-		items:   Option<usize>,
-	},
-	/// A changed file's lines.
-	Lines(u32, u32),
-	/// A new, untracked file.
-	New,
+	/// A folder's entries, once listed.
+	Folder(Option<usize>),
 	/// Ignored by git.
 	Ignored,
 	/// What it is (`source`, `markdown`…).
 	Kind(&'static str),
 	/// Why it can't be listed.
 	Error(String),
-}
-
-/// What git says about a root-relative path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct GitFact {
-	/// Added and removed lines, both sides.
-	pub lines: Option<(u32, u32)>,
-	/// The chip.
-	pub chip:  Option<(&'static str, &'static str)>,
-	/// Untracked.
-	pub new:   bool,
-}
-
-/// The repository's working tree by root-relative path, and every changed
-/// path (for folder counts).
-#[derive(Default)]
-pub(super) struct Git {
-	/// Each changed file's facts.
-	pub files: HashMap<String, GitFact>,
-}
-
-impl Git {
-	/// Reads `repo`'s working tree, paths made relative to the files root.
-	fn read(session: &Session, repo: Option<&Place>, prefix: Option<&str>) -> Self {
-		let Some((repo, prefix)) = repo.and_then(|r| Some((session.repos.get(r)?, prefix?))) else {
-			return Self::default();
-		};
-		let mut files = HashMap::new();
-		for f in &repo.snap.working.files {
-			let Some(rel) = f.path.strip_prefix(prefix) else {
-				continue;
-			};
-			let mut lines = None::<(u32, u32)>;
-			for (a, d) in [f.unstaged_stat, f.staged_stat].into_iter().flatten() {
-				let (aa, dd) = lines.unwrap_or_default();
-				lines = Some((aa + a, dd + d));
-			}
-			let new = f.unstaged == Some(Change::Untracked);
-			files.insert(rel.to_owned(), GitFact { lines, chip: chip_of(f), new });
-		}
-		Self { files }
-	}
-
-	/// Changed files under folder `rel` (root-relative, `/`-joined).
-	pub fn under(&self, rel: &str) -> usize {
-		if rel.is_empty() {
-			return self.files.len();
-		}
-		self
-			.files
-			.keys()
-			.filter(|p| p.len() > rel.len() && p.starts_with(rel) && p.as_bytes()[rel.len()] == b'/')
-			.count()
-	}
 }
 
 /// A working file's letter chip.
@@ -155,18 +85,7 @@ pub(super) fn chip_of(f: &stencil_git::model::WorkingFile) -> Option<(&'static s
 	})
 }
 
-/// The chip a status alone gives (no repository read yet).
-const fn status_chip(status: Status) -> Option<(&'static str, &'static str)> {
-	match status {
-		Status::Clean => None,
-		Status::Untracked => Some(("?", "u")),
-		Status::Staged => Some(("A", "a")),
-		Status::Modified => Some(("M", "m")),
-		Status::Conflicted => Some(("!", "c")),
-	}
-}
-
-/// A clean file's kind word.
+/// A file's kind word.
 const fn kind_word(kind: FileKind) -> &'static str {
 	match kind {
 		FileKind::Folder => "folder",
@@ -199,9 +118,8 @@ pub(super) fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
 	rel
 }
 
-/// The folder's entries: shown ones in the page's order, with their git
-/// facts.
-fn build(session: &Session, p: &super::Page, git: &Git) -> Vec<Entry> {
+/// The folder's entries in the page's order.
+fn build(session: &Session, p: &super::Page) -> Vec<Entry> {
 	let Some(root) = session.files.root() else {
 		return Vec::new();
 	};
@@ -229,13 +147,6 @@ fn build(session: &Session, p: &super::Page, git: &Git) -> Vec<Entry> {
 		let flags = tree.flags(kid);
 		let ignored = flags.has(Flags::IGNORED);
 		let exec = flags.has(Flags::EXEC);
-		let rel_s = String::from_utf8_lossy(&rel);
-		let status = if dir {
-			tree.aggregate(kid)
-		} else {
-			tree.status(kid)
-		};
-		let gf = git.files.get(rel_s.as_ref()).copied();
 		let fact = if let Some(err) = tree.error(kid) {
 			Fact::Error(listing_error_message(err).into_owned())
 		} else if ignored {
@@ -248,18 +159,9 @@ fn build(session: &Session, p: &super::Page, git: &Git) -> Vec<Entry> {
 					.filter(|&&k| view.shows(tree, k))
 					.count()
 			});
-			Fact::Folder { changed: git.under(&rel_s), items }
+			Fact::Folder(items)
 		} else {
-			match gf {
-				Some(g) if g.new => Fact::New,
-				Some(GitFact { lines: Some((a, d)), .. }) => Fact::Lines(a, d),
-				_ => Fact::Kind(kind_word(FileKind::of(raw, false, exec))),
-			}
-		};
-		let chip = if dir {
-			None
-		} else {
-			gf.and_then(|g| g.chip).or_else(|| status_chip(status))
+			Fact::Kind(kind_word(FileKind::of(raw, false, exec)))
 		};
 		out.push(Entry {
 			node: kid,
@@ -268,8 +170,6 @@ fn build(session: &Session, p: &super::Page, git: &Git) -> Vec<Entry> {
 			dir,
 			ignored,
 			exec,
-			status,
-			chip,
 			fact,
 		});
 	}
@@ -281,7 +181,6 @@ fn build(session: &Session, p: &super::Page, git: &Git) -> Vec<Entry> {
 				.then_with(|| ext(&a.name).cmp(ext(&b.name)))
 				.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
 		}),
-		Sort::Changes => out.sort_by_key(|e| e.status == Status::Clean),
 	}
 	out
 }
@@ -487,33 +386,10 @@ impl RetainedComponent for FactLineView {
 fn sub_parts(sub: &RowSub) -> Vec<(&'static str, String)> {
 	let mut out = Vec::new();
 	match sub {
-		RowSub::Fact(Fact::Folder { changed, items }) => {
-			if *changed > 0 {
-				out.push((
-					"w",
-					stencil_i18n::tr!(
-						"files_carly.files_phone_rows.changed_changed",
-						changed = stencil_i18n::Arg::display(changed)
-					),
-				));
-			}
+		RowSub::Fact(Fact::Folder(items)) => {
 			if let Some(n) = items {
-				if *changed > 0 {
-					out.push(("", String::from(" · ")));
-				}
 				out.push(("", count(*n, "item", "items")));
 			}
-		},
-		RowSub::Fact(Fact::Lines(a, d)) => {
-			out.push(("a", format!("+{a}")));
-			out.push(("", String::from(" ")));
-			out.push(("d", format!("−{d}")));
-		},
-		RowSub::Fact(Fact::New) => {
-			out.push((
-				"",
-				stencil_i18n::tr!("files_carly.files_phone_rows.new_untracked").into_owned(),
-			));
 		},
 		RowSub::Fact(Fact::Ignored) => {
 			out.push(("", stencil_i18n::tr!("files_carly.files_phone_rows.ignored").into_owned()));
@@ -578,11 +454,10 @@ fn reconcile_sub(doc: &mut Document, host: NodeId, sub: &RowSub) {
 /// Trailing chips/badges on a phone row (`span.fb-tr`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RowTrail {
-	pub chip:   Option<(&'static str, &'static str)>,
-	pub rolled: usize,
-	pub chev:   bool,
-	pub kbd:    Option<String>,
-	pub abn:    Option<(u32, u32)>,
+	pub chip: Option<(&'static str, &'static str)>,
+	pub chev: bool,
+	pub kbd:  Option<String>,
+	pub abn:  Option<(u32, u32)>,
 }
 
 /// Props shared by the folder, Changed, Search and Branches.
@@ -693,9 +568,6 @@ fn render_row(
 					if let Some((letter, tone)) = p.trail.chip {
 						<span class={format!("fb-st {tone}")}>{letter}</span>
 					}
-					if p.trail.rolled > 0 {
-						<span class="fb-roll">{format!("●{}", p.trail.rolled)}</span>
-					}
 					if p.trail.chev {
 						<span class="fb-chev" aria-hidden="true"><Icon props={Icon::ChevR}/></span>
 					}
@@ -737,7 +609,7 @@ fn patch_rename_msg(doc: &mut Document, msg: NodeId, rename: Option<(&str, Optio
 
 /// Rebuilds the folder's entries when anything they show changed and
 /// refills the mounted rows; the folder's rows show in the All scope.
-pub(super) fn sync(app: &mut Tern, repo: Option<&Place>) {
+pub(super) fn sync(app: &mut Tern) {
 	let items = super::items_node(app);
 	if items == NodeId::default() {
 		return;
@@ -749,20 +621,16 @@ pub(super) fn sync(app: &mut Tern, repo: Option<&Place>) {
 		app.session
 			.files
 			.root()
-			.map(|r| (r.tree.generation(), r.repaint)),
+			.map(|r| (stencil_hash::hash(&r.key), r.tree.generation())),
 		p.dir.clone(),
 		p.sort,
 		filetree::view_of(&app.session.settings.file_tree),
-		repo.cloned(),
-		app.session.repos.version,
 		stencil_i18n::revision(),
 	);
-	let prefix = repo.and_then(|repo| super::repo_prefix(app, repo));
 	let session = &app.session;
 	let page = &mut app.tree.phone;
 	if app.ui.memo::<Entry, _>(items, revision, |_, _| {
-		let git = Git::read(session, repo, prefix.as_deref());
-		page.list = build(session, page, &git);
+		page.list = build(session, page);
 		if page
 			.rename
 			.as_ref()
@@ -828,17 +696,10 @@ pub(super) fn refill(app: &mut Tern) {
 			if e.dir {
 				label.push_str(", folder");
 			}
-			if e.status != Status::Clean {
-				label.push_str(", ");
-				label.push_str(&e.status.localized_word());
-			}
 			if on {
 				label.push_str(", open");
 			}
 			let mut classes = Vec::new();
-			if let Some((_, tone)) = e.chip {
-				classes.push(if tone == "d" { "c" } else { tone });
-			}
 			if e.ignored {
 				classes.push("ig");
 			}
@@ -860,15 +721,7 @@ pub(super) fn refill(app: &mut Tern) {
 					icon: RowIcon::Entry(e.name.clone(), e.dir, e.exec),
 					title: RowTitle::File { name: e.name.clone(), dir: e.dir },
 					sub: RowSub::Fact(e.fact.clone()),
-					trail: RowTrail {
-						chip: e.chip,
-						rolled: match e.fact {
-							Fact::Folder { changed, .. } => changed,
-							_ => 0,
-						},
-						chev: e.dir,
-						..RowTrail::default()
-					},
+					trail: RowTrail { chev: e.dir, ..RowTrail::default() },
 				},
 				rename,
 			);
@@ -929,18 +782,6 @@ pub(super) fn trigger_flash(app: &mut Tern, rel: &[u8]) {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn a_folder_counts_the_changes_under_it_alone() {
-		let mut git = Git::default();
-		for p in ["src/a.rs", "src/view/b.rs", "srcs/c.rs", "d.rs"] {
-			git.files.insert(p.to_owned(), GitFact::default());
-		}
-		assert_eq!(git.under("src"), 2);
-		assert_eq!(git.under("src/view"), 1);
-		assert_eq!(git.under(""), 4);
-		assert_eq!(git.under("lib"), 0);
-	}
 
 	#[test]
 	fn a_search_marks_the_word_where_folding_changes_its_length() {

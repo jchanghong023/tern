@@ -1255,20 +1255,6 @@ pub enum Command {
 	/// Go to the focused file's previous git change (wrapping).
 	#[key(id = "previous_change", label = "core.commands.previous_change", icon = Icon::Diff)]
 	PrevChange,
-	/// Enable or disable daemon-side Language Servers (LSP).
-	#[key(
-		label = "core.commands.toggle_lsp",
-		icon = Icon::Code,
-		keywords = "core.command_keywords.toggle_lsp",
-	)]
-	ToggleLsp,
-	/// Restart the active language server for the focused file (or all servers).
-	#[key(
-		label = "core.commands.restart_lsp",
-		icon = Icon::Refresh,
-		keywords = "core.command_keywords.restart_lsp",
-	)]
-	RestartLsp,
 	/// Jump to the symbol definition under the caret via LSP.
 	#[key(
 		label = "core.commands.lsp_go_to_definition",
@@ -1688,8 +1674,6 @@ impl Command {
 			Self::NextChange | Self::PrevChange => {
 				super::file::focused(app).is_some_and(|id| super::file::has_changes(app, id))
 			},
-			Self::ToggleLsp => true,
-			Self::RestartLsp => app.session.settings.lsp.enabled,
 			Self::LspNextDiagnostic
 			| Self::LspPrevDiagnostic
 			| Self::LspGoToDefinition
@@ -3010,8 +2994,6 @@ impl Command {
 			| Self::OpenFileOutside
 			| Self::CopyFilePath
 			| Self::CopyRelativePath
-			| Self::ToggleLsp
-			| Self::RestartLsp
 			| Self::LspGoToDefinition
 			| Self::LspGoToTypeDefinition
 			| Self::LspGoToImplementation

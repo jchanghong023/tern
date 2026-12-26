@@ -52,8 +52,14 @@ for notice in LICENSE THIRD-PARTY-NOTICES.txt; do
     install -m 0644 -- "$notice" "$stage/$notice"
     record "$stage/$notice" "$notice" Tern
 done
-install -m 0755 -- "$base/run.csh" "$stage/run.csh"
-record "$stage/run.csh" tools/centos7/run.csh Tern
+for script in run.csh run-fast.csh run-safe.csh diagnose.csh; do
+    install -m 0755 -- "$base/$script" "$stage/$script"
+    record "$stage/$script" "tools/centos7/$script" Tern
+done
+for file in diagnose.sh README.md; do
+    install -m 0644 -- "$base/$file" "$stage/$file"
+    record "$stage/$file" "tools/centos7/$file" Tern
+done
 for script in launch.sh with-xdg-runtime.sh; do
     install -m 0755 -- "$base/$script" "$stage/bin/$script"
     record "$stage/bin/$script" "tools/centos7/$script" Tern

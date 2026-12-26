@@ -7,11 +7,6 @@ use stencil_code::{CodeAction, CodePolicy};
 
 use super::*;
 
-/// Synced on a file view's root so [`CodePolicy::lsp_click`] only intercepts
-/// ⌘-clicks when LSP is active for the block.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct LspClickEnabled(pub(super) bool);
-
 /// Attaches [`CodePolicy`] and a [`CodeAction`] receiver on `root` for file
 /// block `id` (`slot == 0` for the primary code view).
 pub(in crate::view) fn wire(doc: &mut stencil_ui::Document, root: NodeId, id: u64, slot: u32) {
@@ -40,23 +35,6 @@ pub(in crate::view) fn policy(id: u64) -> CodePolicy {
 			let press = press.clone();
 			crate::view::defer(doc, move |app| {
 				lsp::on_key(app, id, &press);
-			});
-			true
-		})),
-		lsp_click: Some(Rc::new(move |doc, root, byte, mods, fallback| {
-			if !doc.context::<LspClickEnabled>(root).is_some_and(|c| c.0) {
-				return false;
-			}
-			let fallback = fallback.cloned();
-			crate::view::defer(doc, move |app| {
-				if !lsp::on_cmd_click(app, id, byte, mods, fallback.as_ref()) {
-					if let Some(target) = fallback {
-						open(app, id, &target, mods);
-					} else if let Some(code) = code_handle(app, id) {
-						code.with(&mut app.ui, |ui, view, doc| view.set_caret(ui, doc, byte));
-						selection_changed(app, id);
-					}
-				}
 			});
 			true
 		})),

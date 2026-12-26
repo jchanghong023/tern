@@ -303,15 +303,6 @@ pub enum FileEvent {
 		/// JSON payload (or error message string when `!ok`).
 		payload_json: String,
 	},
-	/// Answer to a read-only query by path.
-	LspQueryResponse {
-		/// The request ticket.
-		ticket:       u64,
-		/// Whether the request succeeded.
-		ok:           bool,
-		/// JSON result or an encoded error string.
-		payload_json: String,
-	},
 	/// Diagnostics published by a language server for open document `doc`.
 	LspDiagnostics {
 		/// The document.
@@ -423,9 +414,8 @@ enum Ticket {
 	Watch(HostId, String),
 	/// A project search on a host ([`Files::search`]).
 	Search(HostId),
-	/// An LSP code-intelligence request on a host ([`Files::lsp_request`]).
+	/// A workspace edit on a host.
 	Lsp(HostId),
-	LspQuery(HostId),
 	/// A project replace on a host ([`Files::replace`]).
 	Replace(HostId),
 	/// A format request on a host ([`Files::format`]).
@@ -444,7 +434,6 @@ impl Ticket {
 			| Self::Stat(host)
 			| Self::Search(host)
 			| Self::Lsp(host)
-			| Self::LspQuery(host)
 			| Self::Replace(host)
 			| Self::Format(host)
 			| Self::WorkspaceSymbols(host) => Some(*host),
@@ -522,27 +511,25 @@ struct Doc {
 /// The window's file contents on every host (see the [module docs](self)).
 pub struct Files {
 	/// Links by host.
-	links:      HashMap<HostId, Link>,
+	links:     HashMap<HostId, Link>,
 	/// What the links heard: the host, the link's id, the news.
-	inbox:      flume::Receiver<(HostId, u64, Inbound)>,
+	inbox:     flume::Receiver<(HostId, u64, Inbound)>,
 	/// The sending end the links push into.
-	outbox:     flume::Sender<(HostId, u64, Inbound)>,
+	outbox:    flume::Sender<(HostId, u64, Inbound)>,
 	/// Wakes the window when an in-process hub answers.
-	wake:       stencil_thread::Later,
+	wake:      stencil_thread::Later,
 	/// Documents by id.
-	docs:       HashMap<u64, Doc>,
+	docs:      HashMap<u64, Doc>,
 	/// Documents by host and hub handle.
-	by_handle:  HashMap<(HostId, u64), u64>,
+	by_handle: HashMap<(HostId, u64), u64>,
 	/// Requests in flight by id.
-	tickets:    HashMap<u64, Ticket>,
+	tickets:   HashMap<u64, Ticket>,
 	/// The next ticket.
-	next:       u64,
+	next:      u64,
 	/// Events not drained yet.
-	events:     Vec<FileEvent>,
+	events:    Vec<FileEvent>,
 	/// Note deletions waiting for their host's link.
-	deletions:  Vec<(HostId, String)>,
-	/// Preferences this window has supplied, replayed before documents resume.
-	lsp_config: Option<stencil_lsp::LspConfig>,
+	deletions: Vec<(HostId, String)>,
 }
 
 impl std::fmt::Debug for Files {
@@ -574,7 +561,6 @@ impl Files {
 			next: 1,
 			events: Vec::new(),
 			deletions: Vec::new(),
-			lsp_config: None,
 		}
 	}
 
@@ -854,23 +840,6 @@ impl Files {
 		self.tickets.remove(&ticket);
 	}
 
-	/// The effective configuration sent to host hubs, including user command
-	/// overrides.
-	pub fn lsp_config(&self) -> Option<&stencil_lsp::LspConfig> {
-		self.lsp_config.as_ref()
-	}
-
-	/// Pushes `config` to every linked host's file hub (if it differs from the
-	/// last pushed config).
-	pub fn set_lsp_config(&mut self, config: stencil_lsp::LspConfig) {
-		if self.lsp_config.as_ref() != Some(&config) {
-			for link in self.links.values().filter(|link| link.up()) {
-				link.send(Request::LspConfig { config: config.clone() });
-			}
-			self.lsp_config = Some(config);
-		}
-	}
-
 	/// Whether position-based requests will see the same text as the local
 	/// editor.
 	pub fn lsp_synced(&self, doc: u64) -> bool {
@@ -882,76 +851,60 @@ impl Files {
 		})
 	}
 
-	/// Sends an LSP code-intelligence request for open document `doc`.
+	/// Reports that LSP is disabled without contacting the document's host.
 	/// Returns `None` if `doc` is not yet bound to a hub handle.
 	pub fn lsp_request(
 		&mut self,
 		doc: u64,
-		method: impl Into<String>,
-		params_json: impl Into<String>,
+		_method: impl Into<String>,
+		_params_json: impl Into<String>,
 	) -> Option<u64> {
-		let d = self.docs.get(&doc)?;
-		let handle = d.handle?;
-		let host = d.host;
-		let ticket = self.ticket();
-		self.tickets.insert(ticket, Ticket::Lsp(host));
-		self.ask(host, ticket, Request::LspRequest {
-			id: ticket,
-			handle,
-			path: None,
-			method: method.into(),
-			params_json: params_json.into(),
-		});
-		Some(ticket)
+		self.docs.get(&doc)?.handle?;
+		Some(self.lsp_disabled())
 	}
 
-	/// Sends a host-wide LSP request (e.g. `restart` or `applyWorkspaceEdit`)
-	/// without requiring a specific document handle.
+	/// Sends a workspace edit to its host; other requests are refused locally.
 	pub fn lsp_host_request(
 		&mut self,
 		host: HostId,
 		method: impl Into<String>,
 		params_json: impl Into<String>,
 	) -> u64 {
+		let method = method.into();
+		if method != "applyWorkspaceEdit" {
+			return self.lsp_disabled();
+		}
 		let ticket = self.ticket();
 		self.tickets.insert(ticket, Ticket::Lsp(host));
 		self.ask(host, ticket, Request::LspRequest {
-			id:          ticket,
-			handle:      0,
-			path:        None,
-			method:      method.into(),
+			id: ticket,
+			handle: 0,
+			path: None,
+			method,
 			params_json: params_json.into(),
 		});
 		ticket
 	}
 
-	/// Queries a host file without opening an editor for it.
-	pub fn lsp_query(
-		&mut self,
-		host: HostId,
-		path: String,
-		method: &str,
-		params_json: String,
-	) -> u64 {
+	fn lsp_disabled(&mut self) -> u64 {
 		let ticket = self.ticket();
-		self.tickets.insert(ticket, Ticket::LspQuery(host));
-		self.ask(host, ticket, Request::LspRequest {
-			id: ticket,
-			handle: 0,
-			path: Some(path),
-			method: method.to_owned(),
-			params_json,
+		self.events.push(FileEvent::LspResponse {
+			ticket,
+			ok: false,
+			payload_json: super::wire::LSP_DISABLED.to_owned(),
 		});
+		Wake::Later(self.wake.clone()).wake();
 		ticket
 	}
 
-	/// Cancels an in-flight LSP request `ticket`.
+	/// Discards an LSP response that is no longer needed.
 	pub fn lsp_cancel(&mut self, ticket: u64) {
-		if let Some(Ticket::Lsp(host) | Ticket::LspQuery(host)) = self.tickets.remove(&ticket)
-			&& let Some(link) = self.links.get(&host)
-		{
-			link.send(Request::LspCancel { id: ticket });
+		if matches!(self.tickets.get(&ticket), Some(Ticket::Lsp(_))) {
+			self.tickets.remove(&ticket);
 		}
+		self.events.retain(
+			|event| !matches!(event, FileEvent::LspResponse { ticket: id, .. } if *id == ticket),
+		);
 	}
 
 	/// Replaces matches of `query` with `replacement` in `dir`'s project on
@@ -1056,14 +1009,6 @@ impl Files {
 	/// Ends request `ticket` with `error`.
 	fn fail(&mut self, ticket: u64, error: Error) {
 		let what = self.tickets.remove(&ticket);
-		if matches!(what, Some(Ticket::LspQuery(_))) {
-			self.events.push(FileEvent::LspQueryResponse {
-				ticket,
-				ok: false,
-				payload_json: r#""disconnected: the host is not connected""#.to_owned(),
-			});
-			return;
-		}
 		if matches!(what, Some(Ticket::Open)) {
 			self.forget(ticket);
 		}
@@ -1273,9 +1218,6 @@ impl Files {
 	/// answered.
 	fn resume(&mut self, host: HostId) {
 		if let Some(link) = self.links.get(&host).filter(|l| l.up()) {
-			if let Some(config) = &self.lsp_config {
-				link.send(Request::LspConfig { config: config.clone() });
-			}
 			self.deletions.retain(|(h, path)| {
 				let here = *h == host;
 				if here {
@@ -1678,18 +1620,12 @@ impl Files {
 					self.pump(doc);
 				}
 			},
-			Reply::LspResponse { id, ok, payload_json } => match self.tickets.remove(&id) {
-				Some(Ticket::LspQuery(_)) => {
-					self
-						.events
-						.push(FileEvent::LspQueryResponse { ticket: id, ok, payload_json });
-				},
-				Some(Ticket::Lsp(_)) => {
+			Reply::LspResponse { id, ok, payload_json } => {
+				if matches!(self.tickets.remove(&id), Some(Ticket::Lsp(_))) {
 					self
 						.events
 						.push(FileEvent::LspResponse { ticket: id, ok, payload_json });
-				},
-				_ => {},
+				}
 			},
 			Reply::LspDiagnostics { handle, diagnostics } => {
 				if let Some(doc) = self.doc_of(host, handle) {

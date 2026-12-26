@@ -57,21 +57,18 @@ fn conflicted(f: &WorkingFile) -> bool {
 		|| f.staged == Some(Change::Conflicted)
 }
 
-/// The shown folder's changed files, and everything staged in the
-/// repository (what a commit takes).
-pub fn counts(app: &Tern, place: &Place) -> (usize, usize) {
+/// Everything staged in the repository (what a commit takes).
+pub fn staged_count(app: &Tern, place: &Place) -> usize {
 	let Some(repo) = app.session.repos.get(place) else {
-		return (0, 0);
+		return 0;
 	};
-	let files = &repo.snap.working.files;
-	let staged = files
+	repo
+		.snap
+		.working
+		.files
 		.iter()
 		.filter(|f| f.staged.is_some() && !conflicted(f))
-		.count();
-	let Some(prefix) = here(app, place) else {
-		return (0, staged);
-	};
-	(under(files, &prefix).count(), staged)
+		.count()
 }
 
 /// The sections of the shown folder: (title, staged side, files).
@@ -367,7 +364,7 @@ pub fn commit(app: &mut Tern) {
 	let Some(root) = super::repo(app) else {
 		return;
 	};
-	if counts(app, &root).1 == 0 {
+	if staged_count(app, &root) == 0 {
 		return;
 	}
 	let Some(id) = git::reveal(app, &root) else {

@@ -9,5 +9,6 @@ files fixture git
 ready
 files page
 click .fb-bpill
+git wait
 wait 600
 shot phone-files-browse-branches

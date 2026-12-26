@@ -2897,6 +2897,33 @@ fn a_daemon_idles_out_with_only_its_tray_attached_unless_a_program_runs() {
 }
 
 #[test]
+fn a_legacy_files_open_is_answered_with_an_error() {
+	let (_, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let rx = join(&mut daemon, 1);
+	daemon.note(Note::Request(1, Request::Hello {
+		version:  wire::FILES_BROWSE_LEVEL - 1,
+		identity: None,
+		kind:     ClientKind::Window,
+		window:   String::new(),
+		fresh:    false,
+		every:    false,
+	}));
+	heard(&rx);
+
+	let root = PathBuf::from("/checkout");
+	daemon.note(Note::Request(1, Request::Fs {
+		id:      1,
+		request: fs::Request::Open { root: root.clone(), opts: fs::Opts::default() },
+	}));
+	assert!(matches!(
+		heard(&rx).as_slice(),
+		[Reply::Fs { id: 1, event: fs::Event::Opened { root: asked, repo: None, error: Some(_) } }]
+			if asked == &root
+	));
+}
+
+#[test]
 fn a_client_keeps_at_most_eight_file_trees_until_it_closes_them_or_leaves() {
 	let tmp = tempfile::tempdir().expect("tmp");
 	let (wakeup, notes) = channel().expect("channel");

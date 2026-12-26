@@ -5,4 +5,4 @@ if ("$launcher" == "") then
     echo "Cannot locate the Tern launcher." > /dev/stderr
     exit 1
 endif
-exec /bin/sh "$launcher:h/bin/launch.sh" $argv:q
+exec /usr/bin/env TERN_CENTOS7_MODE=adaptive /bin/sh "$launcher:h/bin/launch.sh" $argv:q

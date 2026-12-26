@@ -53,12 +53,36 @@ fn hibernate_defaults_partial_override_and_clamp() {
 
 	loaded.hibernate.idle_minutes = u32::MAX;
 	loaded.hibernate.min_rss_mb = u32::MAX;
-	loaded.lsp.idle_timeout_secs = u32::MAX;
 	loaded.clamp();
-	assert_eq!(loaded.lsp.idle_timeout_secs, crate::settings::lsp::MAX_IDLE_TIMEOUT_SECS);
 	assert_eq!(loaded.hibernate.idle_minutes, MAX_HIBERNATE_IDLE_MINUTES);
 	assert_eq!(loaded.hibernate.min_rss_mb, MAX_HIBERNATE_RSS_MB);
 	assert_eq!(loaded.hibernate.visible_idle_minutes, 45);
+}
+
+#[cfg(native)]
+#[test]
+fn legacy_language_server_settings_are_ignored_and_preserved() {
+	let dir = tempfile::tempdir().unwrap();
+	let stored = serde_json::json!({
+		"lsp": {"enabled": true, "custom_commands": "rust=rust-analyzer"},
+		"font_size": 23,
+	});
+	let path = dir.path().join(FILE);
+	let original = stored.to_string();
+	std::fs::write(&path, &original).unwrap();
+	let mut settings = Settings::load_from(dir.path());
+	assert_eq!(settings.font_size, 23);
+	assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+	assert!(
+		serde_json::to_value(&settings)
+			.unwrap()
+			.get("lsp")
+			.is_none()
+	);
+	settings.font_size = 24;
+	write(dir.path(), settings.changes().unwrap()).unwrap();
+	let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+	assert_eq!(saved, serde_json::json!({"lsp": stored["lsp"], "font_size": 24}));
 }
 
 #[test]

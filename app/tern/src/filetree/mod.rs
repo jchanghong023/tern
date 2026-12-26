@@ -12,11 +12,6 @@
 //! ([`stencil_files::worker::Worker`] or a daemon session), answers arrive
 //! through [`poll`], which merges them and reports what the view must do
 //! beyond redrawing ([`Effect`]).
-//!
-//! The engine's `git status` runs also serve the pane headers ([`covers`]),
-//! and go to a git view's repository when one shows the root's ([`lend`]).
-
-pub mod lend;
 pub mod persist;
 
 use std::{
@@ -30,7 +25,6 @@ use stencil_files::{
 	model::{Flat, Load, NodeIx, Row, Splice, Tree, View},
 	ops::{Op, Outcome, UndoRecord},
 	proto::{Change, Event, Match, Opts, Prio, RelPath, Request, join, rel_of},
-	status::StatusMap,
 };
 use stencil_kit::Selection;
 use web_time::Instant;
@@ -180,15 +174,9 @@ pub struct Root {
 	pub first_rows:   Option<f32>,
 	/// The last listing's round trip (ms).
 	pub last_list:    f32,
-	/// Status runs and the last one's duration (ms).
-	pub status:       (u32, f32),
-	/// The repository at a glance (the header's git part).
-	pub summary:      Option<crate::gitinfo::Summary>,
 	/// When folders were collapsed, in document time (ms): auto-reveal leaves
 	/// them alone for 2 s.
 	pub collapsed_at: HashMap<NodeIx, f64>,
-	/// Rows shown need a full refill (statuses changed).
-	pub repaint:      u64,
 	/// How the rows changed since the view last drew them, oldest first
 	/// (it plays them: [`crate::view::files::rows::Motion`]); a rebuild
 	/// clears them.
@@ -221,10 +209,7 @@ impl Root {
 			opened_at: Instant::now(),
 			first_rows: None,
 			last_list: 0.0,
-			status: (0, 0.0),
-			summary: None,
 			collapsed_at: HashMap::new(),
-			repaint: 0,
 			moved: Vec::new(),
 			identity: String::new(),
 		}
@@ -437,8 +422,6 @@ pub struct Files {
 	/// The tab chosen (kept in `files.json`; read when the pane first
 	/// shows, [`restore_tab`]).
 	pub tab:            FilesTab,
-	/// Whose status runs serve the shown root ([`lend`]).
-	lend:               lend::Lend,
 }
 
 impl Files {
@@ -479,14 +462,14 @@ impl Files {
 		!self.pending.is_empty()
 			|| !self.resolving.is_empty()
 			|| self.root().is_some_and(|r| {
-				!r.opened
-					|| (r.repo.is_some() && r.status.0 == 0)
-					|| !r.asked.is_empty()
-					|| r.reveal.is_some()
-					|| r
-						.filter
-						.as_ref()
-						.is_some_and(|f| !f.done && !f.query.is_empty())
+				r.error.is_none()
+					&& (!r.opened
+						|| !r.asked.is_empty()
+						|| r.reveal.is_some()
+						|| r
+							.filter
+							.as_ref()
+							.is_some_and(|f| !f.done && !f.query.is_empty()))
 			})
 	}
 
@@ -536,9 +519,8 @@ pub const fn view_of(settings: &crate::settings::FileTreeSettings) -> View {
 
 /// Tern's own background-written folders (logs, state, cache).
 ///
-/// For [`stencil_files::worker::Config::quiet`]: a Files pane on a git
-/// checkout holding them (a dotfiles repo at home) runs no `git status` per
-/// log line or autosave.
+/// For [`stencil_files::worker::Config::quiet`]: incidental writes here
+/// do not cause Files to re-read ignore rules.
 #[cfg(native)]
 pub fn quiet_dirs() -> Vec<PathBuf> {
 	let mut dirs: Vec<PathBuf> = [
@@ -625,34 +607,6 @@ pub fn set_shown(session: &mut Session, shown: bool) {
 	}
 	files.shown = shown;
 	files.send_visibility();
-	lend::sync(session);
-}
-
-/// The shown root's checkout as its engine last read it, for pane headers.
-///
-/// A [`crate::gitinfo::Cover`] on this machine while the pane shows (its
-/// engine runs status on every change), once a read landed.
-#[cfg(native)]
-pub fn covers(files: &Files) -> Vec<crate::gitinfo::Cover> {
-	let Some(root) = files.root().filter(|r| {
-		r.opened
-			&& files.backend_shown(r.key.host)
-			&& files
-				.backends
-				.iter()
-				.any(|(host, backend)| *host == r.key.host && matches!(backend, Backend::Local(_)))
-	}) else {
-		return Vec::new();
-	};
-	let (Some(repo), Some(summary)) = (&root.repo, &root.summary) else {
-		return Vec::new();
-	};
-	vec![crate::gitinfo::Cover {
-		root:    repo.clone(),
-		summary: summary.clone(),
-		reads:   u64::from(root.status.0),
-		live:    false,
-	}]
 }
 
 /// Watches for changes (`true`) or polls shown folders instead.
@@ -910,15 +864,7 @@ pub fn poll(session: &mut Session) -> Option<Vec<Effect>> {
 		}
 		apply_run(session, host, &mut run, view, &mut effects);
 	}
-	// An engine's ask wakes the pane with no event.
-	lend::sync(session);
 	session.files.persist_tick();
-	// A status read goes to the pane headers in its checkout now
-	// ([`covers`]).
-	#[cfg(native)]
-	if changed {
-		session.watch_git();
-	}
 	if changed {
 		session.files.generation += 1;
 		Some(effects)
@@ -929,7 +875,7 @@ pub fn poll(session: &mut Session) -> Option<Vec<Effect>> {
 
 impl Files {
 	/// Only the current root's host is visible; other hosts keep their
-	/// watcher briefly but must not poll or run git status in the background.
+	/// watcher briefly but must not poll in the background.
 	fn send_visibility(&self) {
 		for (host, backend) in &self.backends {
 			backend.send(Request::Shown(self.backend_shown(*host)));
@@ -1127,7 +1073,6 @@ fn apply(
 				tracing::warn!(host, path = %path.display(), error = %error, "cannot open filetree root");
 			}
 			root.error = error;
-			root.tree.set_statuses(StatusMap::default());
 			if root.error.is_some() {
 				return;
 			}
@@ -1198,21 +1143,11 @@ fn apply(
 				root.reveal = None;
 			}
 		},
-		Event::Status { delta, summary, ms } => {
-			root.status = (root.status.0 + 1, ms);
-			// Without a repository of its own a root has no summary: the
-			// status only marks nested checkouts' rows.
-			root.summary = root.repo.is_some().then_some(summary);
-			if !delta.is_empty() {
-				root.tree.apply_status(&delta);
-				root.repaint += 1;
-			}
-		},
 		Event::Matches { generation, items, total, indexed, done, ms } => {
 			let Some(filter) = root.filter.as_mut().filter(|f| f.generation == generation) else {
 				return;
 			};
-			matches(filter, &root.tree, &items, total, indexed, done, ms, effects);
+			matches(filter, &items, total, indexed, done, ms, effects);
 		},
 		Event::Live(on) => {
 			root.live = on;
@@ -1407,10 +1342,8 @@ fn kids_listing(tree: &Tree, node: NodeIx) -> Listing {
 }
 
 /// Filter results arrived: rebuild the results tree, cursor on the best.
-#[expect(clippy::too_many_arguments, reason = "one event's fields")]
 fn matches(
 	filter: &mut Filtered,
-	main: &Tree,
 	items: &[Match],
 	total: u32,
 	indexed: u32,
@@ -1433,7 +1366,7 @@ fn matches(
 	paths.sort_unstable_by(|a, b| a.0.cmp(b.0));
 	// The builder hands back each match's node: resolving 5 000 paths
 	// again took most of the UI thread's share.
-	let (tree, nodes) = Tree::from_paths(paths.iter().copied(), main.statuses());
+	let (tree, nodes) = Tree::from_paths(paths.iter().copied());
 	filter.tree = tree;
 	filter.matched = nodes.into_iter().collect();
 	let view = View { hidden: true, ignored: true, compact: false, ..View::default() };
@@ -1873,14 +1806,6 @@ pub fn rebuild_rows(session: &mut Session) {
 		b.send(Request::SetOpts(opts));
 	}
 	files.generation += 1;
-}
-
-/// Asks the shown root's engine to re-read git status (window focus, a
-/// finished command under the root).
-pub fn refresh_status(session: &Session) {
-	if let Some(root) = session.files.root() {
-		session.files.send(root.key.host, Request::Refresh);
-	}
 }
 
 /// Every open-state flag along a row's chain.

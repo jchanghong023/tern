@@ -817,17 +817,6 @@
 	.ft-row.here-in .ft-here svg {
 		display: none;
 	}
-	/* the git mark keeps one column, the row's last (a 6px dot and its margins): the open file's dot stands before
-   it, never between it and the edge */
-	.ft-st {
-		display: block;
-		flex: none;
-		order: 2;
-		width: 6px;
-		height: 6px;
-		margin: 0 1px;
-		border-radius: 50%;
-	}
 	.ft-dot {
 		display: none;
 		flex: none;
@@ -844,33 +833,7 @@
 			color: var(--t1);
 		}
 	}
-	/* git: every row carries a 6px dot (folders in the strongest descendant tone); files also tint the label */
 	.ft-row {
-		/* --st paints dots; text takes the -ink variant (≥4.5:1) */
-		&.s-mod {
-			--st: var(--warn);
-			--st-ink: var(--warn-ink);
-		}
-		&.s-stg {
-			--st: var(--ok);
-			--st-ink: var(--ok-ink);
-		}
-		&.s-new {
-			--st: var(--t3);
-			--st-ink: var(--t3);
-		}
-		&.s-bad {
-			--st: var(--bad);
-			--st-ink: var(--bad-ink);
-		}
-		&.leaf.s-mod .lbl,
-		&.leaf.s-stg .lbl,
-		&.leaf.s-bad .lbl {
-			color: var(--st-ink);
-		}
-		.ft-st {
-			background: var(--st, transparent);
-		}
 		/* ignored and cut */
 		&.ign {
 			color: var(--t4);
@@ -1735,13 +1698,6 @@
 			overflow: hidden;
 			text-overflow: ellipsis;
 		}
-		.fb-ab {
-			color: var(--accent-ink);
-			font-size: 13px;
-			&[hidden] {
-				display: none;
-			}
-		}
 		.fb-bc {
 			display: flex;
 			color: var(--t4);
@@ -1993,10 +1949,6 @@
 			&.d {
 				--tc: var(--bad);
 			}
-		}
-		.fb-roll {
-			color: var(--warn-ink);
-			font: 500 12px/1 var(--sans);
 		}
 		.fb-chev {
 			display: flex;

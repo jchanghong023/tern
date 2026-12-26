@@ -78,6 +78,9 @@ use stencil_textbuf::{
 
 use crate::{daemon::wire::DecodeError, pb::files as pb};
 
+pub(super) const LSP_DISABLED: &str = r#""language servers are disabled""#;
+pub(super) const LSP_QUERY_DISABLED: &str = r#""disabled: language servers are disabled""#;
+
 /// The origin of changes that came from the disk (reloads, reverts).
 pub const DISK: u64 = 0;
 
@@ -461,12 +464,13 @@ pub enum Request {
 		/// The search.
 		id: u64,
 	},
-	/// Configure daemon-side language servers on this host.
+	/// Legacy configuration message, ignored by the hub.
 	LspConfig {
-		/// Full LSP configuration (when `enabled == false`, all servers stop).
+		/// The client's requested configuration.
 		config: LspConfig,
 	},
-	/// Run a code-intelligence request against the server for `handle`.
+	/// Apply a workspace edit or receive a disabled response for a legacy LSP
+	/// request.
 	LspRequest {
 		/// The window's id for the answer.
 		id:          u64,
@@ -479,7 +483,7 @@ pub enum Request {
 		/// JSON-encoded request parameters.
 		params_json: String,
 	},
-	/// Cancel an in-flight [`Request::LspRequest`].
+	/// Legacy cancellation message, ignored by the hub.
 	LspCancel {
 		/// The request id to cancel.
 		id: u64,

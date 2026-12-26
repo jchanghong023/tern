@@ -35,7 +35,6 @@ mod git;
 mod gpu;
 mod lines;
 mod load;
-mod lsp;
 mod memory;
 mod network;
 mod run;
@@ -203,7 +202,6 @@ fn card(placed: &Placed) -> Option<Box<dyn Card>> {
 		Kind::Builtin(b) => match b {
 			Builtin::Cwd => cwd::card(),
 			Builtin::Git => git::card(),
-			Builtin::Lsp => lsp::card(),
 			Builtin::Run => run::card(),
 			Builtin::Lines => lines::card(),
 			Builtin::Size => size::card(),

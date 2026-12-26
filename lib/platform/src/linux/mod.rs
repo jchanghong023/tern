@@ -67,6 +67,7 @@ use std::{ffi::c_void, num::NonZeroU32, ptr::NonNull, sync::OnceLock};
 pub(crate) use host::QueuedCommand;
 pub use host::{Host, Proxy, Window};
 pub use wayland::on_presentation_error;
+pub use x11::Centos7Mode;
 
 use crate::{App, HostError, WindowOptions};
 
@@ -171,6 +172,8 @@ pub enum GpuSurface {
 		screen:     i32,
 		/// The window.
 		window:     NonZeroU32,
+		/// The compatibility package paces software uploads on this connection.
+		wire_paced: bool,
 	},
 }
 

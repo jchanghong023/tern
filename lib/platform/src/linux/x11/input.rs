@@ -46,7 +46,7 @@ use x11rb::{
 };
 use xkbcommon_dl::keysyms;
 
-use super::{Conn, raw};
+use super::{CENTOS7_CORE, Conn, raw};
 #[cfg(feature = "global-input")]
 use crate::GlobalInput;
 use crate::{
@@ -70,8 +70,6 @@ const GLOBAL_NOTCH: f64 = 40.0;
 /// event mask's first and second words: x11rb's [`XIEventMask`] stops at
 /// event 26.
 const GESTURES: [u32; 2] = [0b1_1111 << 27, 1];
-
-const CENTOS7_CORE: bool = option_env!("TERN_CENTOS7_X11_CORE").is_some();
 
 /// A scroll valuator of a device.
 #[derive(Clone, Copy, Debug)]

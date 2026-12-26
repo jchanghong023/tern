@@ -163,7 +163,6 @@ pub fn title_menu(app: &mut Tern, anchor: NodeId) {
 	for (label, by) in [
 		(stencil_i18n::tr!("files_carly.files_phone_acts.sort_by_name"), Sort::Name),
 		(stencil_i18n::tr!("files_carly.files_phone_acts.sort_by_kind"), Sort::Kind),
-		(stencil_i18n::tr!("files_carly.files_phone_acts.changes_first"), Sort::Changes),
 	] {
 		items.push(
 			MenuItem::new(label)
@@ -194,14 +193,16 @@ fn view_toggle(app: &mut Tern, flip: impl FnOnce(&mut crate::settings::FileTreeS
 	app.render();
 }
 
-/// Lists the folder again and re-reads git status.
+/// Lists the folder again and refreshes Git if its view is open.
 fn refresh(app: &mut Tern) {
 	if let Some(node) = folder_node(app) {
 		app.session
 			.files
 			.list(node, stencil_files::proto::Prio::Reveal);
 	}
-	filetree::refresh_status(&app.session);
+	if let Some(root) = super::active_git(app).cloned() {
+		app.session.repos.refresh(&root);
+	}
 	app.render();
 }
 

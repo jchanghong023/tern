@@ -1,4 +1,6 @@
 #!/bin/sh
+# Quit the existing Tern GUI normally before selecting a different run*.csh
+# launcher; a forwarded window launch keeps the running GUI's mode.
 set -eu
 root=${0%/bin/launch.sh}
 case $root in

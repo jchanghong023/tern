@@ -168,6 +168,32 @@ mod tests {
 	}
 
 	#[test]
+	fn retired_language_servers_cannot_be_enabled_by_plugins() {
+		let mut app = settings_app();
+		let lua = mlua::Lua::new();
+		scoped(&lua, &mut app, &Caller::Plugin(String::from("settings-test")), |cx| {
+			lua.globals().set("cx", cx)?;
+			lua.load(
+				r#"
+				local original = cx.settings:get("font_size")
+				assert(not pcall(function() cx.settings:get("lsp.enabled") end))
+				assert(not pcall(function() cx.settings:set("lsp.enabled", true) end))
+				assert(not pcall(function()
+					cx.settings:set_many({font_size = original + 1, lsp = {enabled = true}})
+				end))
+				assert(cx.settings:get("font_size") == original)
+				assert(#cx.actions:list("toggle_lsp") == 0)
+				assert(#cx.actions:list("restart_lsp") == 0)
+				assert(not pcall(function() cx:command("toggle_lsp") end))
+				assert(not pcall(function() cx.actions:run("restart_lsp") end))
+			"#,
+			)
+			.exec()
+		})
+		.expect("retired language server settings and commands");
+	}
+
+	#[test]
 	fn settings_namespace_rejects_invalid_atomic_and_overlapping_patches() {
 		let mut app = settings_app();
 		let before = app.session.settings.clone();

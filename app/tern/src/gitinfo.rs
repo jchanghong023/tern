@@ -27,20 +27,17 @@
 //! session hands each of its results over as a [`Cover`]
 //! ([`GitInfo::cover`]):
 //!
-//! - the Files pane's root: its engine runs the same `git status` on every
-//!   change of it (or has the git view's repository read it,
-//!   [`crate::filetree::lend`]);
-//! - a repository a git view on screen keeps reading
-//!   ([`crate::filetree::lend::git_covers`]): while a file watch refreshes it
-//!   on every change ([`crate::gitwatch`]; a mark there needs no read), else
-//!   while its last read is no older than this worker would poll the checkout
-//!   ([`cover_lasts`]): a view that stops reading (its window unfocused) lets
-//!   the cover lapse, and the checkout is polled here again.
+//! - a repository a git view on screen keeps reading ([`crate::gitwatch`]):
+//!   while a file watch refreshes it on every change ([`crate::gitwatch`]; a
+//!   mark there needs no read), else while its last read is no older than this
+//!   worker would poll the checkout ([`cover_lasts`]): a view that stops
+//!   reading (its window unfocused) lets the cover lapse, and the checkout is
+//!   polled here again.
 //!
 //! The worker shows a covered checkout's directories what the cover found
 //! and polls it no more; a mark there is answered by the next cover read
-//! (the session asks the Files engine or the repository for one as the
-//! command finishes), or, when none comes within [`COVER_WAIT`], by a read
+//! (the session can ask the repository for one as the command finishes),
+//! or, when none comes within [`COVER_WAIT`], by a read
 //! of its own.
 //!
 //! A browser tab reads nothing: its panes' directories are on the daemon's

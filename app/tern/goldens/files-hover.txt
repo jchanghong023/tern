@@ -1,9 +1,11 @@
-# A row's tooltip: its relative path and git state.
+# A folder row's tooltip names its relative path. Wait for the fixture's
+# root, as the previously followed tree can also have a docs folder.
 ready
-files fixture git
-ready
-files expand src
-files wait
-hover .ft-row.s-mod
+files fixture small
+expect-node ".ft-title[title='tern-files-small']"
+expect-node ".ft-row.dir[data-name='docs']"
+files expand docs
+expect-node ".ft-row.dir[data-name='images']"
+hover ".ft-row.dir[data-name='images']"
 wait 700
 shot files-hover

@@ -13,7 +13,7 @@
 //! section#tn-files.fb[aria-label=Files]          (in #panel)
 //!   header.fb-nav    ‹ Back (labelled) · title (its menu) · ⋯ (the folder's)
 //!   div.fb-loc       host chip and path at the root, else crumbs
-//!   div.fb-strip     branch pill (Branches) · All | Changed   (in a checkout)
+//!   div.fb-strip     Branches · All | Changed   (in a checkout)
 //!   div.fb-chips     search scopes                          (searching)
 //!   div.fb-body      the scroller: div.rows (the folder, virtual) or
 //!                    div.fb-list (Changed, results, Branches)
@@ -36,7 +36,6 @@ mod search;
 
 use std::{
 	borrow::Cow,
-	fmt::Write as _,
 	path::{Path, PathBuf},
 };
 
@@ -82,8 +81,6 @@ pub enum Sort {
 	Name,
 	/// Folders first, then by extension.
 	Kind,
-	/// Changed entries first, then by name.
-	Changes,
 }
 
 /// What lies over the folder.
@@ -114,6 +111,8 @@ pub struct Page {
 	over:               Over,
 	/// All or Changed.
 	scope:              Scope,
+	/// The repository open in an explicit Git view, if any.
+	git:                Option<Place>,
 	/// The entries' order.
 	sort:               Sort,
 	/// Each folder's scroll offset, kept as it was left.
@@ -203,23 +202,20 @@ enum BarMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PhoneProps {
-	open:          bool,
-	back:          String,
-	title:         String,
-	folder:        bool,
-	selecting:     bool,
-	renaming:      Option<bool>,
-	searching:     bool,
-	in_repo:       bool,
-	branch_name:   String,
-	branch_ab:     String,
-	changed_count: usize,
-	scope:         Scope,
-	loc:           LocProps,
-	chips:         Vec<search::SearchChip>,
-	show_folder:   bool,
-	list:          ListMode,
-	bar:           BarMode,
+	open:        bool,
+	back:        String,
+	title:       String,
+	folder:      bool,
+	selecting:   bool,
+	renaming:    Option<bool>,
+	searching:   bool,
+	in_repo:     bool,
+	scope:       Scope,
+	loc:         LocProps,
+	chips:       Vec<search::SearchChip>,
+	show_folder: bool,
+	list:        ListMode,
+	bar:         BarMode,
 }
 
 #[derive(Default)]
@@ -252,17 +248,9 @@ impl RetainedComponent for PhonePage {
 	fn patch(doc: &mut Document, root: NodeId, state: &mut PhonePageState, props: PhoneProps) {
 		let show_folder = props.show_folder;
 		state.search_input = NodeId::default();
-		let changed_label = if props.changed_count > 0 {
-			stencil_i18n::tr!(
-				"files_carly.files_phone_mod.changed_changed",
-				changed = stencil_i18n::Arg::display(&props.changed_count)
-			)
-		} else {
-			stencil_i18n::tr!("files_carly.files_phone_mod.changed").into_owned()
-		};
 		let seg = SegmentedBar::default()
 			.option("all", stencil_i18n::tr!("files_carly.files_phone_mod.all"))
-			.option("changed", changed_label)
+			.option("changed", stencil_i18n::tr!("files_carly.files_phone_mod.changed"))
 			.value(if props.scope == Scope::Changed {
 				"changed"
 			} else {
@@ -380,16 +368,9 @@ impl RetainedComponent for PhonePage {
 				<div class="fb-strip"
 					hidden={(!(props.in_repo && props.folder) || props.searching).then_some(true)}>
 					<button class="fb-bpill tp-press tp-btn" type="button"
-						aria-label={stencil_i18n::tr!(
-							"files_carly.files_phone_mod.branch_name_branches",
-							name = stencil_i18n::Arg::display(&props.branch_name)
-						)}
 						on:click={PhoneAction::OpenBranches}>
 						<i:branch/>
-						<span class="fb-br">{props.branch_name.as_str()}</span>
-						<span class="fb-ab" hidden={props.branch_ab.is_empty().then_some(true)}>
-							{props.branch_ab.as_str()}
-						</span>
+						<span class="fb-br">{stencil_i18n::tr!("files_carly.files_phone_mod.branches")}</span>
 						<span class="fb-bc" aria-hidden="true"><i:chev-r/></span>
 					</button>
 					<SegmentedBar class:mode-seg={true} class:fb-seg={true} props={seg}
@@ -705,8 +686,8 @@ pub const fn covers(app: &Tern, pane: u64) -> bool {
 	app.tree.phone.open && app.tree.phone.pane == pane
 }
 
-/// The drawer's Files row says where Files opens: `studio:/work/stencil`
-/// and the git part (`●5 ↑5`); `None` with nothing to follow.
+/// The drawer's Files row says where Files opens: `studio:/work/stencil`;
+/// `None` with nothing to follow.
 pub fn drawer_meta(app: &Tern) -> Option<String> {
 	let (host, dir, _) = filetree::wanted(&app.session)?;
 	let root = app
@@ -716,24 +697,11 @@ pub fn drawer_meta(app: &Tern) -> Option<String> {
 		.filter(|r| r.key.host == host && dir.starts_with(&r.key.path));
 	let path = root.map_or(dir.as_path(), |r| r.key.path.as_path());
 	let name = app.session.host(host).map_or_default(|h| h.name.clone());
-	let mut text = if name.is_empty() {
+	Some(if name.is_empty() {
 		tilde(path)
 	} else {
 		format!("{name}:{}", tilde(path))
-	};
-	if let Some(s) = root.and_then(|r| r.summary.as_ref()) {
-		let changed = s.modified + s.staged + s.untracked + s.conflicted;
-		if changed > 0 {
-			let _ = write!(text, " ●{changed}");
-		}
-		if s.ahead > 0 {
-			let _ = write!(text, " ↑{}", s.ahead);
-		}
-		if s.behind > 0 {
-			let _ = write!(text, " ↓{}", s.behind);
-		}
-	}
-	Some(text)
+	})
 }
 
 /// `path` as the location line spells it.
@@ -1042,13 +1010,34 @@ fn abs(app: &Tern, rel: &[u8]) -> Option<(hosts::HostId, PathBuf)> {
 	Some((root.key.host, root.abs(rel)))
 }
 
-/// The repository the page follows ([`crate::view::git::focused_root`]),
-/// opened (its root and session) once read.
+/// The repository the page follows, for explicit Git actions.
 fn repo(app: &mut Tern) -> Option<Place> {
 	let dir = crate::view::git::focused_root(app)?;
-	match app.session.repos.open(&dir) {
+	open_repo(app, &dir)
+}
+
+fn open_repo(app: &mut Tern, dir: &Place) -> Option<Place> {
+	match app.session.repos.open(dir) {
 		Opening::Open(root) => Some(root),
 		Opening::Finding | Opening::Failed(_) => None,
+	}
+}
+
+/// The repository shown by Branches or Changed, not the ordinary file list.
+pub(crate) fn active_git(app: &Tern) -> Option<&Place> {
+	let p = &app.tree.phone;
+	if p.open && p.shows_git() {
+		p.git.as_ref()
+	} else {
+		None
+	}
+}
+
+impl Page {
+	fn shows_git(&self) -> bool {
+		self.search.is_none()
+			&& (matches!(self.over, Over::Branches(_))
+				|| (self.over == Over::Folder && self.scope == Scope::Changed))
 	}
 }
 
@@ -1099,9 +1088,15 @@ pub fn sync(app: &mut Tern) {
 	filetree::follow(&mut app.session);
 	land(app);
 	walk(app);
-	let repo = repo(app);
-	rows::sync(app, repo.as_ref());
-	let props = phone_props(app, repo.as_ref());
+	let dir = crate::view::git::focused_root(app);
+	let in_repo = dir.is_some();
+	app.tree.phone.git = if app.tree.phone.shows_git() {
+		dir.as_ref().and_then(|dir| open_repo(app, dir))
+	} else {
+		None
+	};
+	rows::sync(app);
+	let props = phone_props(app, in_repo);
 	app.ui.patch_component::<PhonePage>(root, props);
 	acts::sync(app);
 }
@@ -1200,7 +1195,7 @@ fn prefetch(app: &mut Tern) {
 /// Mounts the page into `#panel` (hidden until it shows).
 fn mount(app: &mut Tern) {
 	let panel = app.regions.panel;
-	let props = phone_props(app, None);
+	let props = phone_props(app, false);
 	let root = app.ui.mount_component::<PhonePage>(panel, props);
 	let (loc, body, items) = app
 		.ui
@@ -1330,7 +1325,7 @@ fn set_scope(app: &mut Tern, scope: Scope) {
 }
 
 /// Builds the full [`PhoneProps`] snapshot for [`PhonePage`].
-fn phone_props(app: &Tern, repo: Option<&Place>) -> PhoneProps {
+fn phone_props(app: &Tern, in_repo: bool) -> PhoneProps {
 	let crumbs = phone_crumbs(app, 0);
 	let p = &app.tree.phone;
 	let open = p.open;
@@ -1340,29 +1335,7 @@ fn phone_props(app: &Tern, repo: Option<&Place>) -> PhoneProps {
 	let searching = p.search.is_some();
 	let scope = p.scope;
 	let back = crumbs.last().map_or_default(|c| c.label.clone());
-	let summary = app.session.files.root().and_then(|r| r.summary.clone());
-	let in_repo = repo.is_some() || summary.is_some();
-	let (branch_name, branch_ab) = if let Some(s) = &summary {
-		let name = s.branch.clone().unwrap_or_else(|| {
-			s.commit
-				.as_deref()
-				.map_or_else(|| String::from("HEAD"), |c| c.chars().take(7).collect())
-		});
-		let mut ab = String::new();
-		if s.ahead > 0 {
-			let _ = write!(ab, "↑{}", s.ahead);
-		}
-		if s.behind > 0 {
-			if !ab.is_empty() {
-				ab.push(' ');
-			}
-			let _ = write!(ab, "↓{}", s.behind);
-		}
-		(name, ab)
-	} else {
-		(String::new(), String::new())
-	};
-	let (changed_count, staged) = repo.map_or((0, 0), |r| changed::counts(app, r));
+	let repo = p.git.as_ref();
 	let loc = loc_props(app);
 	let chips = if searching {
 		search::chips(app)
@@ -1389,7 +1362,9 @@ fn phone_props(app: &Tern, repo: Option<&Place>) -> PhoneProps {
 		BarMode::Branches { query: p.refs_q.clone() }
 	} else {
 		let here = leaf(app, &p.dir);
-		BarMode::Folder { here, staged: (scope == Scope::Changed).then_some(staged) }
+		let staged =
+			(scope == Scope::Changed).then(|| repo.map_or(0, |r| changed::staged_count(app, r)));
+		BarMode::Folder { here, staged }
 	};
 	PhoneProps {
 		open,
@@ -1400,9 +1375,6 @@ fn phone_props(app: &Tern, repo: Option<&Place>) -> PhoneProps {
 		renaming,
 		searching,
 		in_repo,
-		branch_name,
-		branch_ab,
-		changed_count,
 		scope,
 		loc,
 		chips,

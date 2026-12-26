@@ -37,7 +37,7 @@ pub enum ViewMode {
 	/// Thumbnail / icon grid with adjustable tile size.
 	#[default]
 	Grid,
-	/// Sortable multi-column details table (Name, Modified, Size, Kind, Git).
+	/// Sortable multi-column details table (Name, Modified, Size, Kind).
 	List,
 	/// Finder-style Miller columns (folder hierarchy + rightmost preview).
 	Columns,
@@ -74,8 +74,9 @@ impl ViewMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SortKey {
-	/// Natural case-folded name order.
+	/// Natural case-folded name order (also used for saved Git status sorts).
 	#[default]
+	#[serde(alias = "status")]
 	Name,
 	/// Modification timestamp.
 	Modified,
@@ -83,13 +84,11 @@ pub enum SortKey {
 	Size,
 	/// Human-readable file kind / extension family.
 	Kind,
-	/// Git working-tree status.
-	Status,
 }
 
 impl SortKey {
 	/// Every sort key in menu order.
-	pub const ALL: [Self; 5] = [Self::Name, Self::Modified, Self::Size, Self::Kind, Self::Status];
+	pub const ALL: [Self; 4] = [Self::Name, Self::Modified, Self::Size, Self::Kind];
 
 	/// Display label, in the active language.
 	pub fn label(self) -> std::borrow::Cow<'static, str> {
@@ -99,7 +98,6 @@ impl SortKey {
 			Self::Modified => tr!("files_carly.files_menu.sort_modified"),
 			Self::Size => tr!("files_carly.explorer.size"),
 			Self::Kind => tr!("files_carly.explorer.kind"),
-			Self::Status => tr!("files_carly.explorer.git_status"),
 		}
 	}
 
@@ -114,20 +112,20 @@ impl SortKey {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupBy {
-	/// Flat list/grid with no group headers.
+	/// Flat list/grid with no group headers (also used for saved Git status
+	/// groups).
 	#[default]
+	#[serde(alias = "status")]
 	None,
 	/// Group by file kind (Folders, Source Code, Images, Documents, …).
 	Kind,
 	/// Group by relative modification period (Today, Yesterday, This Week, …).
 	Date,
-	/// Group by git status (Modified, Staged, Untracked, Clean).
-	Status,
 }
 
 impl GroupBy {
 	/// Every grouping option in menu order.
-	pub const ALL: [Self; 4] = [Self::None, Self::Kind, Self::Date, Self::Status];
+	pub const ALL: [Self; 3] = [Self::None, Self::Kind, Self::Date];
 
 	/// Display label, in the active language.
 	pub fn label(self) -> std::borrow::Cow<'static, str> {
@@ -136,7 +134,6 @@ impl GroupBy {
 			Self::None => tr!("files_carly.explorer.none"),
 			Self::Kind => tr!("files_carly.explorer.kind"),
 			Self::Date => tr!("files_carly.files_menu.sort_modified"),
-			Self::Status => tr!("files_carly.explorer.git_status"),
 		}
 	}
 }
@@ -421,6 +418,20 @@ mod tests {
 		assert!(b.go_up());
 		assert_eq!(b.dir, PathBuf::from("/a/b"));
 		assert!(!b.can_forward());
+	}
+
+	#[test]
+	fn saved_git_status_order_falls_back_to_name_without_groups() {
+		let block: ExplorerBlock = serde_json::from_str(
+			r#"{"dir":"/work","mode":"list","sort":"status","descending":true,"group":"status","show_hidden":true}"#,
+		)
+		.expect("load a Files block saved before Git status sorting was removed");
+		assert_eq!(block.dir, PathBuf::from("/work"));
+		assert_eq!(block.mode, ViewMode::List);
+		assert_eq!(block.sort, SortKey::Name);
+		assert!(block.descending);
+		assert_eq!(block.group, GroupBy::None);
+		assert!(block.show_hidden);
 	}
 
 	#[test]

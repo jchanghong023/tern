@@ -723,7 +723,6 @@ fn discrete(settings: &Settings) -> Settings {
 		park_pile: 0.0,
 		park_pile_size: 0.0,
 		git: git::discrete(&settings.git),
-		lsp: files::discrete_lsp(&settings.lsp),
 		sqlite: databases::discrete(&settings.sqlite),
 		disasm: disasm::discrete(&settings.disasm),
 		notebook: notebooks::discrete(&settings.notebook),
@@ -921,7 +920,6 @@ impl PrefsModel for TernPrefsModel {
 				|| cloud
 				|| delay(old) != delay(&next)
 				|| old.background.crossfade != next.background.crossfade
-				|| old.lsp.enabled != next.lsp.enabled
 				|| old.files.math_input != next.files.math_input
 				|| old.hibernate.enabled != next.hibernate.enabled
 				|| old.renderer != next.renderer;

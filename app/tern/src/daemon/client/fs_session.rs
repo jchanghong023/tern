@@ -1,5 +1,7 @@
 //! Files tree sessions on the daemon's machine ([`Client::fs_session`]).
 
+use std::path::PathBuf;
+
 use super::*;
 
 /// What an [`FsSession`] shares with the reader.
@@ -41,8 +43,37 @@ impl Tree {
 			(state.open.clone(), state.resolve.clone())
 		};
 		for request in open.into_iter().chain(resolve) {
-			shared.send(&Request::Fs { id, request });
+			self.send(shared, id, request);
 		}
+	}
+
+	/// An older daemon would start status reads as soon as it opens a tree.
+	/// Resolve alone does not open a tree, and Close still frees its session.
+	fn send(&self, shared: &Shared, id: u64, request: fs::Request) {
+		if shared.level() < wire::FILES_BROWSE_LEVEL {
+			let message = "Update this host's Tern to browse its files";
+			let event = match request {
+				fs::Request::Open { root, .. } => {
+					fs::Event::Opened { root, repo: None, error: Some(message.to_owned()) }
+				},
+				fs::Request::Op { id, .. } => fs::Event::OpDone {
+					id,
+					outcome: stencil_files::ops::Outcome {
+						errors: vec![(PathBuf::new(), message.to_owned())],
+						..Default::default()
+					},
+				},
+				fs::Request::Resolve { .. } | fs::Request::Close => {
+					shared.send(&Request::Fs { id, request });
+					return;
+				},
+				_ => return,
+			};
+			self.file(event);
+			shared.notify(Capability::FileTree);
+			return;
+		}
+		shared.send(&Request::Fs { id, request });
 	}
 
 	/// Remembers `request` for reconnects as it goes out.
@@ -78,7 +109,7 @@ impl FsSession {
 	/// Sends `request` to the engine.
 	pub fn send(&self, request: fs::Request) {
 		self.tree.note(&request);
-		self.shared.send(&Request::Fs { id: self.id, request });
+		self.tree.send(&self.shared, self.id, request);
 	}
 
 	/// The next event that arrived, if any.

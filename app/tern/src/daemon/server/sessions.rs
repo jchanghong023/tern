@@ -659,6 +659,30 @@ impl Daemon {
 			retire(client.sessions.fs.remove(&id).into_iter().collect());
 			return;
 		}
+		if client.conn.version < wire::FILES_BROWSE_LEVEL {
+			match request {
+				fs::Request::Open { root, .. } => {
+					let error = Some(String::from("Update Tern to browse files on this host"));
+					let event = fs::Event::Opened { root, repo: None, error };
+					queue(&client.conn.tx, &Reply::Fs { id, event });
+					return;
+				},
+				fs::Request::Op { id: operation, .. } => {
+					let outcome = stencil_files::ops::Outcome {
+						errors: vec![(
+							PathBuf::new(),
+							String::from("Update Tern to use Files on this host"),
+						)],
+						..Default::default()
+					};
+					let event = fs::Event::OpDone { id: operation, outcome };
+					queue(&client.conn.tx, &Reply::Fs { id, event });
+					return;
+				},
+				fs::Request::Resolve { .. } => {},
+				_ => return,
+			}
+		}
 		if !client.sessions.fs.contains_key(&id) {
 			let started = if room(&client.sessions.fs, id, MAX_TREES) {
 				// The engine's threads only nudge the loop, which forwards

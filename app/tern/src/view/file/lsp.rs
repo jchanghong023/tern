@@ -1,5 +1,4 @@
 //! Window-side Language Server Protocol (LSP) UX:
-//! - Host configuration and server lifecycle for installed language servers
 //! - Diagnostics feeding `CodeView::set_diagnostics`
 //! - Inlay hints feeding `CodeView::set_inlay_hints`
 //! - Semantic tokens feeding `CodeView::set_semantic_tokens`
@@ -12,7 +11,6 @@
 //! - Rename Symbol inline input (`F2`) applying multi-file `WorkspaceEdit` via
 //!   hub
 //! - Document Formatting (`⌥⇧F`)
-//! - The widget bar's focused language server status
 
 pub(super) mod hover;
 pub(super) mod words;
@@ -31,7 +29,6 @@ use stencil_kit::{
 use stencil_lsp::{
 	ServerStatus,
 	position::text_edits_to_changeset,
-	registry::{ServerPreference, language_id_for_path, language_id_for_text, preferred_server},
 	types::{
 		CodeActionOrCommand, CompletionContext, CompletionItem, CompletionList,
 		CompletionTriggerKind, DiagnosticSeverity, Documentation, InlayHintLabel, Location,
@@ -50,6 +47,10 @@ use crate::{
 	files::wire::{LspDiagnostic, LspInlay, LspSemantic},
 	view::commands::Command,
 };
+
+// Tern does not support language servers. Editor-local completions, plugin
+// hovers, and workspace edits do not require one.
+const SERVER_ENABLED: bool = false;
 
 const LSP: Sheet = sheet!("../../../styles/lsp.css");
 const POPUP_SHEET: Option<(&str, &Sheet)> = Some(("tn-lsp", &LSP));
@@ -86,8 +87,6 @@ enum Pending {
 	InlayHints { block: u64, doc: u64, version: u64 },
 	/// Semantic tokens around `block`'s viewport at `(doc, doc_version)`.
 	SemanticTokens { block: u64, doc: u64, version: u64 },
-	/// Manual server restart.
-	Restart,
 }
 
 /// Coordinates and disposition of the latest definition gesture.
@@ -116,9 +115,6 @@ impl Navigation {
 /// Active status of one language server reported by a host.
 #[derive(Clone, Debug)]
 struct RunningServer {
-	server:       String,
-	language:     String,
-	workspace:    String,
 	status:       ServerStatus,
 	capabilities: Option<ServerCapabilities>,
 }
@@ -136,14 +132,13 @@ struct CompletionSite {
 
 impl CompletionSite {
 	fn current(self, app: &Tern) -> bool {
-		app.session.settings.lsp.enabled
-			&& app.session.settings.lsp.completion
-			&& (self.words
-				|| app
+		(self.words
+			|| (SERVER_ENABLED
+				&& app
 					.files
 					.lsp
 					.capabilities(self.doc)
-					.is_some_and(|c| c.completion))
+					.is_some_and(|c| c.completion)))
 			&& app.files.doc_of_block(self.block).is_some_and(|d| {
 				d.id == self.doc
 					&& d.text.as_ref().is_some_and(|t| {
@@ -185,8 +180,6 @@ struct CompletionCandidate {
 /// All window-side LSP state stored in [`Files`].
 #[derive(Default)]
 pub(super) struct LspState {
-	/// Last preferences translated into a hub configuration.
-	config:           Option<crate::settings::lsp::LspSettings>,
 	/// Navigation waits for pending edits to reach the host before sending byte
 	/// positions.
 	navigation:       Option<Navigation>,
@@ -209,49 +202,8 @@ pub(super) struct LspState {
 	hover:            hover::State,
 }
 
-/// Sends changed preferences to file hosts before binding their documents.
-pub(super) fn sync_config(app: &mut Tern) {
-	let desired = &app.session.settings.lsp;
-	if app.files.lsp.config.as_ref() != Some(desired) {
-		let previous = app.files.lsp.config.replace(desired.clone());
-		let turning_off = !desired.enabled && previous.as_ref().is_some_and(|p| p.enabled);
-		let inlays_off = !desired.inlay_hints && previous.as_ref().is_some_and(|p| p.inlay_hints);
-		let semantic_off =
-			!desired.semantic_tokens && previous.as_ref().is_some_and(|p| p.semantic_tokens);
-		let hover_off = !desired.hover && previous.as_ref().is_some_and(|p| p.hover);
-		let signatures_off =
-			!desired.signature_help && previous.as_ref().is_some_and(|p| p.signature_help);
-		let config = desired.to_lsp_config();
-		let rebind = app
-			.files
-			.client
-			.lsp_config()
-			.is_some_and(|sent| sent.servers != config.servers);
-		app.files.client.set_lsp_config(config);
-		if turning_off || rebind {
-			clear_all(app);
-			return;
-		}
-		if inlays_off {
-			clear_annotations(app, false);
-		}
-		if semantic_off {
-			clear_semantic(app);
-		}
-		if hover_off || inlays_off {
-			hover::close(app);
-		}
-		if signatures_off {
-			close_signature(app);
-		}
-	}
-}
-
 /// Applies pending editor updates after file views are bound and laid out.
 pub(super) fn sync(app: &mut Tern) {
-	if !app.session.settings.lsp.enabled {
-		return;
-	}
 	finish_landing(app);
 	sync_queries(app);
 }
@@ -259,18 +211,22 @@ pub(super) fn sync(app: &mut Tern) {
 /// Releases position queries only after the daemon has the editor's snapshot.
 pub(super) fn sync_queries(app: &mut Tern) {
 	sync_completion(app);
-	if app.session.settings.lsp.enabled && app.session.settings.lsp.inlay_hints {
-		request_visible_inlays(app);
+	if !SERVER_ENABLED {
+		return;
 	}
-	if app.session.settings.lsp.enabled && app.session.settings.lsp.semantic_tokens {
-		request_visible_semantic(app);
-	}
+	request_visible_inlays(app);
+	request_visible_semantic(app);
 	if let Some(nav) = &app.files.lsp.navigation {
 		if !nav.current(app) {
 			app.files.lsp.navigation = None;
 		} else if app.files.client.lsp_synced(nav.doc) {
-			let state = focused_server(app).map(|s| s.state);
-			if matches!(state, Some(Status::Waiting | Status::Starting)) {
+			let state = app
+				.files
+				.lsp
+				.servers
+				.get(&nav.doc)
+				.map(|server| &server.status);
+			if matches!(state, None | Some(ServerStatus::Starting)) {
 				return;
 			}
 			let nav = app.files.lsp.navigation.take().expect("checked above");
@@ -301,53 +257,6 @@ pub(super) fn sync_queries(app: &mut Tern) {
 	}
 }
 
-/// Clears all LSP overlays, diagnostics, inlay hints, and cached statuses when
-/// LSP is toggled OFF.
-fn clear_all(app: &mut Tern) {
-	close_all_popups(app);
-	app.files.lsp.pending.clear();
-	app.files.lsp.navigation = None;
-	app.files.lsp.landing = None;
-	app.files.lsp.servers.clear();
-	app.files.lsp.diagnostics.clear();
-	clear_annotations(app, true);
-	clear_semantic(app);
-}
-
-/// Drops every code renderer's semantic tokens, back to the grammar's
-/// colors alone.
-fn clear_semantic(app: &mut Tern) {
-	for block in &app.files.blocks {
-		let Some(code) = views::code_handle(app, block.id) else {
-			continue;
-		};
-		let _ = app.ui.take_state::<SemanticRange>(code.root());
-		if let Some(text) = app.files.doc(block.doc).and_then(|d| d.text.as_ref()) {
-			code.with_view(&mut app.ui, |ui, view| {
-				view.set_semantic_tokens(ui, &text.borrow(), Vec::new());
-			});
-		}
-	}
-}
-
-fn clear_annotations(app: &mut Tern, diagnostics: bool) {
-	for block in &app.files.blocks {
-		let Some(code) = views::code_handle(app, block.id) else {
-			continue;
-		};
-		let _ = app.ui.take_state::<InlayRange>(code.root());
-		if let Some(text) = app.files.doc(block.doc).and_then(|d| d.text.as_ref()) {
-			code.with_view(&mut app.ui, |ui, view| {
-				let doc = text.borrow();
-				if diagnostics {
-					view.set_diagnostics(ui, &doc, Vec::new());
-				}
-				view.set_inlay_hints(ui, &doc, Vec::new());
-			});
-		}
-	}
-}
-
 /// Closes every floating LSP overlay.
 pub(super) fn close_all_popups(app: &mut Tern) {
 	close_completion(app);
@@ -373,104 +282,9 @@ impl LspState {
 	}
 }
 
-/// Lifecycle of the focused file's server. Waiting means the host has not
-/// reported for this document, not that another project has a server running.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::view) enum Status {
-	Off,
-	Waiting,
-	Stopped,
-	Starting,
-	Ready,
-	Error,
-}
-
-impl Status {
-	pub(in crate::view) fn label(self) -> std::borrow::Cow<'static, str> {
-		match self {
-			Self::Off => tr!("widgets.cards_lsp.status_off"),
-			Self::Waiting => tr!("widgets.cards_lsp.status_waiting"),
-			Self::Stopped => tr!("widgets.cards_lsp.status_stopped"),
-			Self::Starting => tr!("widgets.cards_lsp.status_starting"),
-			Self::Ready => tr!("widgets.cards_lsp.status_ready"),
-			Self::Error => tr!("widgets.cards_lsp.status_error"),
-		}
-	}
-}
-
-/// Borrowed facts about the focused source, including while its host is
-/// offline.
-pub(in crate::view) struct FocusedServer<'a> {
-	pub(in crate::view) block:     u64,
-	pub(in crate::view) host:      HostId,
-	pub(in crate::view) language:  &'a str,
-	pub(in crate::view) server:    Option<&'a str>,
-	pub(in crate::view) workspace: Option<&'a str>,
-	pub(in crate::view) error:     Option<&'a str>,
-	pub(in crate::view) state:     Status,
-	pub(in crate::view) enabled:   bool,
-	pub(in crate::view) online:    bool,
-}
-
-/// The language server language of `doc`: its path's, or for an unnamed
-/// script, its interpreter line's.
-pub(super) fn doc_language(doc: &Doc) -> Option<&'static str> {
-	match &doc.text {
-		Some(text) => language_id_for_text(&doc.file.path, &text.borrow().text),
-		None => language_id_for_path(&doc.file.path),
-	}
-}
-
-/// Reads only the focused source's host report; unsupported views have no
-/// widget face.
-pub(in crate::view) fn focused_server(app: &Tern) -> Option<FocusedServer<'_>> {
-	let block = app.session.focus_id()?;
-	let pane = app.session.pane(block)?.file()?;
-	if !pane.mode.is_code() || pane.is_note() {
-		return None;
-	}
-	let host = pane.file.host;
-	let online = app.files.client.reaches(host);
-	// A retargeted block may still be bound to the previous document until
-	// the next stage sync. Never show that file's server in the meantime.
-	let doc = app
-		.files
-		.doc_of_block(block)
-		.filter(|doc| online && doc.file == pane.file);
-	let report = doc.and_then(|doc| app.files.lsp.servers.get(&doc.id));
-	let language = report
-		.map(|s| s.language.as_str())
-		.or_else(|| doc.map_or_else(|| language_id_for_path(&pane.file.path), doc_language))?;
-	let preference = preferred_server(language, app.files.client.lsp_config()?)?;
-	let enabled = app.session.settings.lsp.enabled;
-	let off = !enabled || matches!(preference, ServerPreference::Disabled);
-	let report = report.filter(|_| !off);
-	let (state, error) = match report.map(|s| &s.status) {
-		None if off => (Status::Off, None),
-		None => (Status::Waiting, None),
-		Some(ServerStatus::Stopped) => (Status::Stopped, None),
-		Some(ServerStatus::Starting) => (Status::Starting, None),
-		Some(ServerStatus::Ready) => (Status::Ready, None),
-		Some(ServerStatus::Error(message)) => (Status::Error, Some(message.as_str())),
-	};
-	Some(FocusedServer {
-		block,
-		host,
-		language,
-		server: report.map(|s| s.server.as_str()),
-		workspace: report.map(|s| s.workspace.as_str()),
-		error,
-		state,
-		enabled,
-		online,
-	})
-}
-
 /// Handles `FileEvent::LspDiagnostics`.
 pub(super) fn on_diagnostics(app: &mut Tern, doc_id: u64, diagnostics: Vec<LspDiagnostic>) -> bool {
-	if !app.session.settings.lsp.enabled
-		|| (!app.session.settings.lsp.diagnostics && !diagnostics.is_empty())
-	{
+	if !SERVER_ENABLED {
 		return false;
 	}
 	let code_diags: Vec<CodeDiag> = diagnostics
@@ -523,32 +337,24 @@ pub(super) fn on_diagnostics(app: &mut Tern, doc_id: u64, diagnostics: Vec<LspDi
 pub(super) fn on_status(
 	app: &mut Tern,
 	doc: u64,
-	server: String,
-	language: String,
-	workspace: String,
 	status: ServerStatus,
 	capabilities: Option<ServerCapabilities>,
 ) -> bool {
-	if !app.session.settings.lsp.enabled || app.files.doc(doc).is_none() {
+	if !SERVER_ENABLED || app.files.doc(doc).is_none() {
 		return false;
 	}
 	let ready = matches!(status, ServerStatus::Ready);
-	app.files.lsp.servers.insert(doc, RunningServer {
-		server,
-		language,
-		workspace,
-		status,
-		capabilities,
-	});
-	if ready && app.session.settings.lsp.inlay_hints {
+	app.files
+		.lsp
+		.servers
+		.insert(doc, RunningServer { status, capabilities });
+	if ready {
 		for block in app.files.blocks.iter().filter(|b| b.doc == doc) {
 			if let Some(code) = views::code_handle(app, block.id) {
 				let _ = app.ui.take_state::<InlayRange>(code.root());
 			}
 		}
 		request_visible_inlays(app);
-	}
-	if ready {
 		refresh_semantic(app, doc);
 	}
 	true
@@ -779,10 +585,7 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 			return true;
 		},
 		Pending::InlayHints { block, doc, version } => {
-			if !app.session.settings.lsp.enabled
-				|| !app.session.settings.lsp.inlay_hints
-				|| !app.files.doc_of_block(block).is_some_and(|d| d.id == doc)
-			{
+			if !SERVER_ENABLED || !app.files.doc_of_block(block).is_some_and(|d| d.id == doc) {
 				return false;
 			}
 			if let Ok(items) = serde_json::from_str::<Vec<LspInlay>>(&payload_json) {
@@ -801,10 +604,7 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 			}
 		},
 		Pending::SemanticTokens { block, doc, version } => {
-			if !app.session.settings.lsp.enabled
-				|| !app.session.settings.lsp.semantic_tokens
-				|| !app.files.doc_of_block(block).is_some_and(|d| d.id == doc)
-			{
+			if !SERVER_ENABLED || !app.files.doc_of_block(block).is_some_and(|d| d.id == doc) {
 				return false;
 			}
 			let text = app.files.doc(doc).and_then(|d| d.text.clone());
@@ -838,15 +638,6 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 				return true;
 			}
 		},
-		Pending::Restart => {
-			toast_level(
-				&mut app.ui,
-				ToastLevel::Info,
-				&stencil_i18n::tr!("widgets.cards_lsp.title"),
-				&stencil_i18n::tr!("files_carly.editor.restarting"),
-			);
-			return true;
-		},
 	}
 	false
 }
@@ -855,7 +646,6 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 
 /// Whether this file's ready server offers `cmd` and the editor can use it.
 pub(in crate::view) fn supports(app: &Tern, block: u64, cmd: Command) -> bool {
-	let settings = &app.session.settings.lsp;
 	let code = views::file_handle(app, block)
 		.and_then(|h| h.view(&app.ui))
 		.is_some_and(|view| view.mode().is_code());
@@ -863,7 +653,7 @@ pub(in crate::view) fn supports(app: &Tern, block: u64, cmd: Command) -> bool {
 	if code && matches!(cmd, Command::LspHover) && app.plugins.editor_hover() {
 		return true;
 	}
-	if !settings.enabled || !code {
+	if !code {
 		return false;
 	}
 	let Some(doc) = app.files.doc_of_block(block) else {
@@ -872,11 +662,9 @@ pub(in crate::view) fn supports(app: &Tern, block: u64, cmd: Command) -> bool {
 	let caps = app.files.lsp.capabilities(doc.id);
 	if matches!(cmd, Command::LspTriggerCompletion) && !caps.is_some_and(|c| c.completion) {
 		// Without a server's completion, the file's own words complete.
-		return settings.completion
-			&& !doc.file.is_note()
-			&& doc.text.as_ref().is_some_and(|t| !t.borrow().read_only());
+		return !doc.file.is_note() && doc.text.as_ref().is_some_and(|t| !t.borrow().read_only());
 	}
-	let Some(caps) = caps else {
+	let Some(caps) = caps.filter(|_| SERVER_ENABLED) else {
 		return false;
 	};
 	match cmd {
@@ -888,9 +676,9 @@ pub(in crate::view) fn supports(app: &Tern, block: u64, cmd: Command) -> bool {
 		Command::LspRenameSymbol => {
 			caps.rename && doc.text.as_ref().is_some_and(|t| !t.borrow().read_only())
 		},
-		Command::LspHover => caps.hover && settings.hover,
-		Command::LspTriggerCompletion => caps.completion && settings.completion,
-		Command::LspNextDiagnostic | Command::LspPrevDiagnostic => settings.diagnostics,
+		Command::LspHover => caps.hover,
+		Command::LspTriggerCompletion => caps.completion,
+		Command::LspNextDiagnostic | Command::LspPrevDiagnostic => true,
 		_ => false,
 	}
 }
@@ -979,8 +767,6 @@ pub(super) fn symbol_actions(app: &mut Tern, block: u64, x: f32, y: f32) -> Vec<
 /// Runs an LSP command from the Command Palette or keyboard shortcut.
 pub(super) fn run_command(app: &mut Tern, cmd: Command) {
 	match cmd {
-		Command::ToggleLsp => toggle_lsp(app),
-		Command::RestartLsp => restart(app, focused(app)),
 		Command::LspNextDiagnostic => step_diagnostic(app, false),
 		Command::LspPrevDiagnostic => step_diagnostic(app, true),
 		Command::LspGoToDefinition => request_goto(app, "definition", false),
@@ -1004,59 +790,6 @@ pub(super) fn run_command(app: &mut Tern, cmd: Command) {
 		},
 		_ => {},
 	}
-}
-
-/// Toggles `settings.lsp.enabled` on/off, persists settings, and immediately
-/// starts or stops daemon language servers.
-pub(super) fn toggle_lsp(app: &mut Tern) {
-	let next = !app.session.settings.lsp.enabled;
-	app.session.settings.lsp.enabled = next;
-	app.session.save_settings();
-	sync_config(app);
-	toast_level(
-		&mut app.ui,
-		ToastLevel::Info,
-		&stencil_i18n::tr!("files_carly.editor.language_servers"),
-		&tr!(if next {
-			"files_carly.editor.enabled"
-		} else {
-			"files_carly.editor.disabled"
-		}),
-	);
-	app.render();
-}
-
-/// Restarts the active language server for `block` (or all servers if `None`).
-pub(in crate::view) fn restart(app: &mut Tern, block: Option<u64>) {
-	if !app.session.settings.lsp.enabled {
-		toast_level(
-			&mut app.ui,
-			ToastLevel::Info,
-			&stencil_i18n::tr!("widgets.cards_lsp.title"),
-			&stencil_i18n::tr!("files_carly.editor.lsp_disabled"),
-		);
-		return;
-	}
-	if let Some(id) = block {
-		if let Some(doc) = app.files.doc_of_block(id).map(|d| d.id)
-			&& let Some(ticket) = app.files.client.lsp_request(doc, "restart", "null")
-		{
-			app.files.lsp.pending.insert(ticket, Pending::Restart);
-		} else {
-			toast_level(
-				&mut app.ui,
-				ToastLevel::Info,
-				&stencil_i18n::tr!("widgets.cards_lsp.title"),
-				&stencil_i18n::tr!("files_carly.editor.waiting_for_file"),
-			);
-		}
-		return;
-	}
-	let ticket = app
-		.files
-		.client
-		.lsp_host_request(crate::session::hosts::LOCAL, "restart", "null");
-	app.files.lsp.pending.insert(ticket, Pending::Restart);
 }
 
 fn step_diagnostic(app: &mut Tern, backward: bool) {
@@ -1147,6 +880,9 @@ fn navigate(
 	beside: bool,
 	fallback: Option<(OpenTarget, Modifiers)>,
 ) -> bool {
+	if !SERVER_ENABLED {
+		return false;
+	}
 	let Some(doc) = app.files.doc_of_block(block) else {
 		return false;
 	};
@@ -1170,7 +906,7 @@ fn navigate(
 }
 
 fn request_references(app: &mut Tern) {
-	if !app.session.settings.lsp.enabled {
+	if !SERVER_ENABLED {
 		return;
 	}
 	let Some((block, doc, host, byte)) = focused_code_context(app) else {
@@ -1186,7 +922,7 @@ fn request_references(app: &mut Tern) {
 }
 
 fn request_code_actions(app: &mut Tern) {
-	if !app.session.settings.lsp.enabled {
+	if !SERVER_ENABLED {
 		return;
 	}
 	let Some((block, doc, host, byte)) = focused_code_context(app) else {
@@ -1202,7 +938,7 @@ fn request_code_actions(app: &mut Tern) {
 }
 
 fn request_rename(app: &mut Tern) {
-	if !app.session.settings.lsp.enabled {
+	if !SERVER_ENABLED {
 		return;
 	}
 	let Some((block, doc, _host, byte)) = focused_code_context(app) else {
@@ -1232,7 +968,7 @@ fn request_rename(app: &mut Tern) {
 /// whether a request started (LSP disabled or no context: `false`, so the
 /// caller can fall back to the external formatter).
 pub(crate) fn request_format(app: &mut Tern) -> bool {
-	if !app.session.settings.lsp.enabled {
+	if !SERVER_ENABLED {
 		return false;
 	}
 	let Some((block, doc, _host, _byte)) = focused_code_context(app) else {
@@ -1462,19 +1198,8 @@ fn request_visible_semantic(app: &mut Tern) {
 	}
 }
 
-/// Whether block `block`'s code renderer shows a language server's semantic
-/// tokens.
-pub(in crate::view) fn semantic_shown(app: &Tern, block: u64) -> bool {
-	views::code_handle(app, block)
-		.and_then(|code| code.view(&app.ui))
-		.is_some_and(|view| view.has_semantic_tokens())
-}
-
 /// Asks again for the semantic tokens of `doc`'s renderers, at the same text.
 fn refresh_semantic(app: &mut Tern, doc: u64) {
-	if !app.session.settings.lsp.semantic_tokens {
-		return;
-	}
 	for block in app.files.blocks.iter().filter(|b| b.doc == doc) {
 		if let Some(code) = views::code_handle(app, block.id) {
 			let _ = app.ui.take_state::<SemanticRange>(code.root());
@@ -1601,62 +1326,8 @@ pub(super) fn on_key(app: &mut Tern, block: u64, press: &KeyPress) -> bool {
 	false
 }
 
-/// Handles `⌘`-click at `byte`: if LSP is enabled and `byte` sits on an
-/// identifier, sends `textDocument/definition` and returns `true`; otherwise
-/// returns `false` so URL/path links work untouched.
-pub(super) fn on_cmd_click(
-	app: &mut Tern,
-	block: u64,
-	byte: usize,
-	mods: Modifiers,
-	fallback: Option<&OpenTarget>,
-) -> bool {
-	if !app.session.settings.lsp.enabled {
-		return false;
-	}
-	let Some(doc) = app.files.doc_of_block(block) else {
-		return false;
-	};
-	let participates = doc_language(doc)
-		.zip(app.files.client.lsp_config())
-		.and_then(|(lang, config)| preferred_server(lang, config))
-		.is_some_and(|pref| !matches!(pref, ServerPreference::Disabled));
-	if !participates {
-		return false;
-	}
-	let method = if mods.shift {
-		"typeDefinition"
-	} else {
-		"definition"
-	};
-	let has_ident = doc
-		.text
-		.as_ref()
-		.is_some_and(|t| identifier_at(&t.borrow().text, byte).is_some());
-	if !has_ident {
-		return false;
-	}
-	// Jump history returns to the clicked symbol, not the caret the pointer left
-	// behind.
-	if let Some(text) = &doc.text
-		&& let Some(code) = views::code_handle(app, block)
-	{
-		code.with_view(&mut app.ui, |ui, view| {
-			view.set_caret(ui, &text.borrow(), byte);
-		});
-	}
-	if focused(app) != Some(block) {
-		app.session.focus(block);
-	}
-	super::code_host::selection_changed(app, block);
-	navigate(app, block, byte, method, mods.alt, fallback.cloned().map(|t| (t, mods)))
-}
-
 /// Requests completion for the new prefix and updates signature help.
 pub(super) fn on_typed(app: &mut Tern, block: u64, inserted: &str) {
-	if !app.session.settings.lsp.enabled {
-		return;
-	}
 	hover::close(app);
 	if inserted.is_empty() {
 		return;
@@ -1664,7 +1335,7 @@ pub(super) fn on_typed(app: &mut Tern, block: u64, inserted: &str) {
 	let last_ch = inserted.chars().last().unwrap_or(' ');
 
 	// Signature help triggers.
-	if app.session.settings.lsp.signature_help {
+	if SERVER_ENABLED {
 		let mut buf = [0; char::MAX_LEN_UTF8];
 		let ch = last_ch.encode_utf8(&mut buf);
 		let retrigger = app
@@ -1688,14 +1359,11 @@ pub(super) fn on_typed(app: &mut Tern, block: u64, inserted: &str) {
 		}
 	}
 
-	if !app.session.settings.lsp.completion {
-		return;
-	}
 	let Some(caps) = app
 		.files
 		.doc_of_block(block)
 		.and_then(|d| app.files.lsp.capabilities(d.id))
-		.filter(|c| c.completion)
+		.filter(|c| SERVER_ENABLED && c.completion)
 	else {
 		if last_ch.is_alphanumeric() || last_ch == '_' {
 			words::trigger(app, block, false);
@@ -1771,7 +1439,8 @@ pub(super) fn sync_completion(app: &mut Tern) {
 		close_completion(app);
 		return;
 	}
-	if let Some(query) = &mut app.files.lsp.completion_query
+	if SERVER_ENABLED
+		&& let Some(query) = &mut app.files.lsp.completion_query
 		&& query.ticket.is_none()
 		&& app.files.client.lsp_synced(query.site.doc)
 	{

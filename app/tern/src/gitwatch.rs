@@ -1,9 +1,8 @@
 //! File watches for the repositories git views show on this machine: a
 //! change in one refreshes it, so a watched repository is not polled.
 //!
-//! The Files engine already watches the repository it lends its status runs
-//! to ([`crate::filetree::lend`]); every other repository a git view shows on
-//! this machine gets a [`RepoWatch`] of its own here while it shows: one OS
+//! A repository a git view shows on this machine gets a [`RepoWatch`] of
+//! its own here while it shows: one OS
 //! watch of the tree on macOS and Windows, an inotify watch per directory
 //! git does not ignore on Linux. The watch's thread notes the repository
 //! and wakes the window; the git view refreshes it once its last refresh
@@ -110,8 +109,8 @@ impl Drop for Watch {
 }
 
 impl Watches {
-	/// Watches each of `roots` (shown in git views, on this machine, not lent
-	/// to the Files engine) and stops watching the others; `wake` wakes the
+	/// Watches each of `roots` (shown in git views on this machine)
+	/// and stops watching the others; `wake` wakes the
 	/// window when one changes.
 	pub fn sync(&mut self, roots: &[Place], wake: &Wake) {
 		self.watches.retain(|watch| roots.contains(&watch.place));
@@ -129,6 +128,30 @@ impl Watches {
 			.watches
 			.iter()
 			.any(|watch| &watch.place == root && watch.installed.get().is_some_and(RepoWatch::live))
+	}
+
+	/// Status reads Git views can share with pane headers: live on watched
+	/// repositories, otherwise only while the result is fresh.
+	pub fn summaries(&self, repos: &Repos) -> Vec<crate::gitinfo::Cover> {
+		let now = Instant::now();
+		self
+			.watches
+			.iter()
+			.filter_map(|watch| {
+				let place = &watch.place;
+				let repo = repos.get(place)?;
+				let read = repo.status_read();
+				let at = read.at.filter(|_| !read.failed)?;
+				let live = watch.installed.get().is_some_and(RepoWatch::live);
+				let fresh = now.saturating_duration_since(at) < crate::gitinfo::cover_lasts(read.took);
+				(live || fresh).then(|| crate::gitinfo::Cover {
+					root: place.root.clone(),
+					summary: repo.worktree_summary(),
+					reads: read.count,
+					live,
+				})
+			})
+			.collect()
 	}
 
 	/// The changed roots to refresh now: those whose last refresh rested

@@ -22,6 +22,8 @@ use std::sync::{
 	Arc,
 	atomic::{AtomicBool, Ordering},
 };
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use parking_lot::Mutex;
@@ -50,6 +52,37 @@ const ACQUIRE_TIMEOUT_NS: u64 = if cfg!(target_os = "android") {
 /// sync) would otherwise starve the window for good.
 const TIMEOUTS_BEFORE_REPLACING: u8 = 3;
 
+/// A timeout is not a loss signal while the software presenter holds images
+/// for X11 uploads. Vulkan does not expose byte progress, so leave generous
+/// room for transport and queued work before trying a speculative recovery.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct UploadWatchdog {
+	budget:  Duration,
+	/// First and last timeouts in the current run of retries.
+	retries: Option<(Instant, Instant)>,
+}
+
+#[cfg(target_os = "linux")]
+impl UploadWatchdog {
+	fn new(size: [u32; 2]) -> Self {
+		let bytes = u64::from(size[0]) * u64::from(size[1]) * 4;
+		// Allow a full 32-bit upload at 128 KiB/s plus queue/round-trip slack.
+		let budget = Duration::from_secs(30 + bytes.div_ceil(128 * 1024));
+		Self { budget, retries: None }
+	}
+
+	fn timed_out(&mut self, now: Instant) -> bool {
+		// Idle or hidden time is not evidence of an acquisition stall.
+		let since = self
+			.retries
+			.filter(|&(_, last)| now - last < Duration::from_secs(1))
+			.map_or(now, |(since, _)| since);
+		self.retries = Some((since, now));
+		now - since >= self.budget
+	}
+}
+
 /// A `VkSurfaceKHR`, destroyed after every swapchain of it.
 pub struct SurfaceHandle {
 	core:                Arc<Core>,
@@ -59,6 +92,9 @@ pub struct SurfaceHandle {
 	/// keep a retired swapchain alive past the window's close.
 	#[cfg(target_os = "linux")]
 	commits:             Option<Arc<stencil_thread::CommitGate>>,
+	/// A software X11 upload can hold an image across many refreshes.
+	#[cfg(target_os = "linux")]
+	wire_paced:          bool,
 }
 
 impl std::fmt::Debug for SurfaceHandle {
@@ -141,9 +177,19 @@ struct SwapState {
 	after_suboptimal: bool,
 	/// Acquires in a row that got no image in time.
 	timeouts:         u8,
+	#[cfg(target_os = "linux")]
+	upload_watchdog:  Option<UploadWatchdog>,
 }
 
 impl SwapState {
+	fn acquired(&mut self) {
+		self.timeouts = 0;
+		#[cfg(target_os = "linux")]
+		if let Some(watchdog) = &mut self.upload_watchdog {
+			watchdog.retries = None;
+		}
+	}
+
 	/// The driver called the swapchain suboptimal (an acquire or a present
 	/// did, the window's transform aside). The image it gave still shows:
 	/// Vulkan counts a suboptimal acquire a success, and some window
@@ -488,6 +534,11 @@ pub unsafe fn surface(core: &Arc<Core>, target: SurfaceTarget) -> Result<Surface
 		core.incremental_present && matches!(&target, SurfaceTarget::Xcb { .. });
 	#[cfg(not(target_os = "linux"))]
 	let incremental_present = false;
+	// Incremental present is enabled only for the compatibility build's CPU
+	// Vulkan driver; the X11 host supplies the mode and server capability.
+	#[cfg(target_os = "linux")]
+	let wire_paced =
+		incremental_present && matches!(&target, SurfaceTarget::Xcb { wire_paced: true, .. });
 	let raw = match target {
 		#[cfg(target_os = "linux")]
 		SurfaceTarget::Wayland { display, surface, commits: gate } => {
@@ -540,6 +591,8 @@ pub unsafe fn surface(core: &Arc<Core>, target: SurfaceTarget) -> Result<Surface
 		incremental_present,
 		#[cfg(target_os = "linux")]
 		commits,
+		#[cfg(target_os = "linux")]
+		wire_paced,
 	});
 	let loader = instance.surface.as_ref().ok_or_else(unsupported)?;
 	// SAFETY: the surface and physical device are live.
@@ -795,6 +848,8 @@ impl backend::Surface<Vulkan> for Surface {
 		let state = SwapState {
 			rotated: capabilities.current_transform != transform,
 			after_suboptimal,
+			#[cfg(target_os = "linux")]
+			upload_watchdog: self.handle.wire_paced.then(|| UploadWatchdog::new(size)),
 			..SwapState::default()
 		};
 		self.swapchain = Some(Arc::new(Swapchain {
@@ -874,12 +929,12 @@ impl backend::Surface<Vulkan> for Surface {
 		};
 		match acquired {
 			Ok((index, false)) => {
-				state.timeouts = 0;
+				state.acquired();
 				drop(state);
 				Acquired::Ready(Self::drawable(&swapchain, index, semaphore))
 			},
 			Ok((index, true)) => {
-				state.timeouts = 0;
+				state.acquired();
 				if !swapchain.turned(&mut state) {
 					state.suboptimal();
 				}
@@ -888,6 +943,14 @@ impl backend::Surface<Vulkan> for Surface {
 			},
 			Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
 				state.free.push(semaphore);
+				#[cfg(target_os = "linux")]
+				if let Some(watchdog) = &mut state.upload_watchdog {
+					if watchdog.timed_out(Instant::now()) {
+						tracing::warn!("software X11 swapchain stopped returning images; replacing it");
+						state.outdated = true;
+					}
+					return Acquired::Timeout;
+				}
 				state.timeouts += 1;
 				if state.timeouts >= TIMEOUTS_BEFORE_REPLACING {
 					tracing::warn!(
@@ -921,6 +984,34 @@ impl backend::Surface<Vulkan> for Surface {
 	}
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod upload_watchdog_tests {
+	use super::*;
+
+	#[test]
+	fn a_slow_large_upload_does_not_trigger_replacement() {
+		let start = Instant::now();
+		let mut watchdog = UploadWatchdog::new([2560, 1440]);
+		for step in 0..=60 {
+			assert!(!watchdog.timed_out(start + Duration::from_millis(step * 500)));
+		}
+	}
+
+	#[test]
+	fn only_sustained_stalls_trigger_the_watchdog() {
+		let mut watchdog = UploadWatchdog::new([800, 600]);
+		let start = Instant::now();
+		assert!(!watchdog.timed_out(start));
+		let resumed = start + watchdog.budget;
+		assert!(!watchdog.timed_out(resumed), "idle time counted as a stall");
+		let steps = watchdog.budget.as_secs() * 2;
+		for step in 1..steps {
+			assert!(!watchdog.timed_out(resumed + Duration::from_millis(step * 500)));
+		}
+		assert!(watchdog.timed_out(resumed + watchdog.budget));
+	}
+}
+
 #[cfg(test)]
 impl Swapchain {
 	/// A swapchain of one image with no window behind it: Vulkan ignores
@@ -932,6 +1023,8 @@ impl Swapchain {
 			incremental_present: false,
 			#[cfg(target_os = "linux")]
 			commits: None,
+			#[cfg(target_os = "linux")]
+			wire_paced: false,
 		});
 		let handle =
 			Arc::new(SwapHandle { core: Arc::clone(core), raw: vk::SwapchainKHR::null(), surface });

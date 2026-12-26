@@ -1,17 +1,12 @@
-//! Read-only code queries on local files, independent of editor panes.
+//! Rejects language server queries without dispatching work to a file host.
 
-use std::{
-	path::Path,
-	rc::Rc,
-	time::{Duration, Instant},
-};
+use std::{path::Path, rc::Rc};
 
-use mlua::{AnyUserData, Lua, UserData, UserDataMethods, Value};
-use serde_json::json;
+use mlua::{Lua, UserData, UserDataMethods, Value};
 use tern_plugins::replica::cap::authorize;
 
 use super::{Caller, Shared, borrow, cap::Grants};
-use crate::{plugins::pending, session::hosts::LOCAL};
+use crate::session::hosts::LOCAL;
 
 pub(super) struct LspCx<'a> {
 	pub(super) app:    Shared<'a>,
@@ -27,16 +22,8 @@ fn coordinate(value: Value) -> mlua::Result<usize> {
 }
 
 impl LspCx<'_> {
-	fn query(
-		&self,
-		lua: &Lua,
-		method: &str,
-		path: String,
-		line: Value,
-		col: Value,
-		include_declaration: bool,
-	) -> mlua::Result<AnyUserData> {
-		let mut app = borrow(&self.app)?;
+	fn query(&self, lua: &Lua, path: String, line: Value, col: Value) -> mlua::Result<()> {
+		let app = borrow(&self.app)?;
 		if let Caller::Plugin(plugin) = self.caller.as_ref() {
 			let approved = app.session.plugin_approvals(LOCAL, plugin, "window");
 			let granted = lua.app_data_ref::<Grants>().is_some_and(|declared| {
@@ -55,34 +42,23 @@ impl LspCx<'_> {
 				stencil_i18n::tr!("cli.plugins_cx_lsp.absolute_path").into_owned(),
 			));
 		}
-		let params = json!({"line": coordinate(line)?, "col": coordinate(col)?, "include_declaration": include_declaration});
-		let query = app.files.lsp_query(path, method, params);
-		let deadline = Instant::now() + Duration::from_secs(30);
-		pending::hold(lua, &mut app, "lsp", Some(deadline), move |_, now| {
-			if now >= deadline {
-				return Some(Err(stencil_i18n::tr!("cli.plugins_cx_lsp.timeout").into_owned()));
-			}
-			let (ok, payload) = query.take()?;
-			Some(if ok {
-				serde_json::from_str(&payload).map_err(|e| format!("io: {e}"))
-			} else {
-				Err(serde_json::from_str(&payload).unwrap_or_else(|e| format!("io: {e}")))
-			})
-		})
+		coordinate(line)?;
+		coordinate(col)?;
+		Err(mlua::Error::runtime(stencil_i18n::tr!("files_carly.editor.lsp_disabled").into_owned()))
 	}
 }
 
 impl UserData for LspCx<'_> {
 	fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
 		for method in ["definition", "hover"] {
-			methods.add_method(method, move |lua, cx, (path, line, col): (String, Value, Value)| {
-				cx.query(lua, method, path, line, col, true)
+			methods.add_method(method, |lua, cx, (path, line, col): (String, Value, Value)| {
+				cx.query(lua, path, line, col)
 			});
 		}
 		methods.add_method(
 			"references",
-			|lua, cx, (path, line, col, include): (String, Value, Value, Option<bool>)| {
-				cx.query(lua, "references", path, line, col, include.unwrap_or(true))
+			|lua, cx, (path, line, col, _): (String, Value, Value, Option<bool>)| {
+				cx.query(lua, path, line, col)
 			},
 		);
 	}
@@ -90,6 +66,8 @@ impl UserData for LspCx<'_> {
 
 #[cfg(all(test, unix))]
 mod tests {
+	use std::time::Duration;
+
 	use super::*;
 	use crate::{
 		plugins::cx::{
@@ -102,7 +80,7 @@ mod tests {
 	};
 
 	#[test]
-	fn queries_require_an_approved_declaration_and_valid_coordinates() {
+	fn plugin_queries_reject_even_approved_valid_requests_without_waiting() {
 		let dir = Dir(std::env::temp_dir().join(format!("tern-cx-lsp-{}", std::process::id())));
 		let vm = window_vm(&dir);
 		let mut app = Tern::new(Session::new(Settings::default(), dir.0.clone(), true));
@@ -133,5 +111,13 @@ mod tests {
 		assert!(
 			error(&mut app, "cx.lsp:hover('/tmp/test.rs', 1, 1.5)").contains("integers starting at 1")
 		);
+		let disabled = stencil_i18n::tr!("files_carly.editor.lsp_disabled");
+		for query in [
+			hover,
+			"cx.lsp:definition('/tmp/test.rs', 1, 1)",
+			"cx.lsp:references('/tmp/test.rs', 1, 1, false)",
+		] {
+			assert!(error(&mut app, query).contains(disabled.as_ref()));
+		}
 	}
 }

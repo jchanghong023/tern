@@ -17,11 +17,21 @@ versions (`src/changelog.rs`).
 
 #### Linux
 
-- CentOS 7 builds on older X11 servers without XI2.2, such as current Exceed, now work with standard keyboard and mouse input, including arrow keys without XKB; XI2.2 and newer servers are unchanged, and first launch uses lighter defaults
+- The CentOS offline bundle offers adaptive, fast and safe launch modes for older X11 servers; quit Tern fully before switching modes
+- The CentOS offline bundle can report CPU, memory and X11 details without starting Tern
+- CentOS builds on older X11 servers without XI2.2 work with standard keyboard and mouse input, including arrow keys without XKB
 
 ### Fixed
 
 - Files: opening a file from a slow folder no longer freezes the window, and late results no longer replace newer selections
+
+### Removed
+
+- Files and Explorer no longer show live Git badges or branch summaries while browsing; Git views, editor markers and automatic fetching still work
+
+#### Linux
+
+- The CentOS offline bundle no longer provides built-in language services in any launch mode; external omp sessions are unaffected
 
 ## 1.0.4
 

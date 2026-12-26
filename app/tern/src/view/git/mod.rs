@@ -34,14 +34,9 @@
 //!
 //! Reads: the repositories on screen re-read their status as the window
 //! takes focus, after a command finishes and every [`POLL_MS`] while it has
-//! focus. The one holding the Files pane's root is the exception: the pane
-//! lends it its `git status` runs, and its engine's watcher refreshes it on
-//! every change ([`crate::filetree::lend`]), so focus and finished commands
-//! go through that engine and the periodic poll only fills a
-//! [`WATCHED_POLL`] silence. The others on this machine get a file watch of
-//! their own where one sees every change ([`crate::gitwatch`]): a change
-//! refreshes them ([`refresh_changed`]), and they too are polled only after
-//! a [`WATCHED_POLL`] silence.
+//! focus. Git views on this machine get a file watch ([`crate::gitwatch`]).
+//! Where the watch sees every change, it drives refreshes
+//! ([`refresh_changed`]) and polling only fills a [`WATCHED_POLL`] silence.
 //!
 //! Keyboard: a block's commit list is its focus home ([`focus`]); the
 //! graph's, inspector's and file lists' keys are in their modules, the
@@ -79,7 +74,9 @@ pub mod travel;
 
 #[cfg(native)]
 use std::cell::RefCell;
-use std::{fmt::Write as _, time::Duration};
+use std::fmt::Write as _;
+#[cfg(native)]
+use std::time::Duration;
 
 use stencil_git::{
 	model::Scope,
@@ -126,10 +123,9 @@ const INSPECTOR_MAX: f32 = 0.6;
 /// unanswered, or still resting after a slow one
 /// ([`stencil_git::repo::POLL_REST`]), sits a tick out.
 const POLL_MS: f64 = 2500.0;
-/// How long after its last status read a watched repository (the one the
-/// Files pane lends its runs to, [`crate::filetree::lend`], or one with a
-/// watch of its own, [`crate::gitwatch`]) is polled anyway: a watch misses
-/// the change counts of its ovnfs checkouts elsewhere.
+/// How long after its last status read a watched repository is polled
+/// anyway: a watch can miss changes in linked checkouts elsewhere.
+#[cfg(native)]
 const WATCHED_POLL: Duration = Duration::from_secs(30);
 /// How soon a watched repository that changed while its last refresh still
 /// rested is looked at again (ms).
@@ -565,12 +561,22 @@ impl Reaction for Git {
 		active.sort();
 		active.dedup();
 		app.session.repos.set_active(&active);
-		crate::filetree::lend::shown(&mut app.session, &active);
+		// The phone's explicit Git views refresh and retain their repository
+		// without adding it to the existing auto-fetch set.
+		let phone = super::files::phone::active_git(app).cloned();
 		#[cfg(native)]
-		sync_watches(app, &active);
+		{
+			if let Some(root) = &phone
+				&& !active.contains(root)
+			{
+				active.push(root.clone());
+			}
+			sync_watches(app, &active);
+		}
 		// Hidden inspectors keep linked worktrees and composer drafts.
 		let mut retained = sheet_roots(app, &mounted(app));
 		retained.extend(super::prefs::git::retained_root(app));
+		retained.extend(phone);
 		app.session.retain_repos(&retained);
 		#[cfg(native)]
 		crate::plugins::reviews_rendered(app);
@@ -866,20 +872,14 @@ pub fn poll(app: &mut Tern) {
 	}
 }
 
-/// Watches the repositories `shown` on this machine but the one the Files
-/// pane lends its runs to, whose engine watches it ([`crate::gitwatch`]).
+/// Watches the repositories shown in Git views on this machine.
 #[cfg(native)]
 fn sync_watches(app: &mut Tern, shown: &[Place]) {
 	use crate::session::hosts;
 
-	let lent = crate::filetree::lend::lent_to(&app.session).cloned();
 	let roots: Vec<Place> = shown
 		.iter()
-		.filter(|place| {
-			place.host == hosts::LOCAL
-				&& hosts::on_this_machine(place.host)
-				&& lent.as_ref() != Some(*place)
-		})
+		.filter(|place| place.host == hosts::LOCAL && hosts::on_this_machine(place.host))
 		.cloned()
 		.collect();
 	let wake = app.session.waker_for(Capability::Git);
@@ -948,44 +948,38 @@ fn shown_roots(app: &Tern) -> Vec<Place> {
 	let visible = blocks(app);
 	let mut roots: Vec<Place> = visible.iter().filter_map(|&id| root(app, id)).collect();
 	roots.extend(sheet_roots(app, &visible));
+	roots.extend(super::files::phone::active_git(app).cloned());
 	roots.sort();
 	roots.dedup();
 	roots
 }
 
-/// Re-reads the repositories on screen now, but the one the Files pane
-/// lends its status runs to: the window's focus asks its engine, which
-/// refreshes it ([`crate::filetree::refresh_status`]).
+/// Re-reads the repositories on screen now.
 fn refresh_shown(app: &mut Tern) {
-	let lent = crate::filetree::lend::lent_to(&app.session).cloned();
 	for root in shown_roots(app) {
-		if lent.as_ref() != Some(&root) {
-			app.session.repos.refresh(&root);
-		}
+		app.session.repos.refresh(&root);
 	}
 }
 
 /// Re-reads the repositories on screen a periodic poll may read now
-/// ([`stencil_git::repo::RepoSession::poll_due`]); a watched one (lent to
-/// the Files pane's engine, or with a watch of its own) only once
+/// ([`stencil_git::repo::RepoSession::poll_due`]); a watched one only once
 /// [`WATCHED_POLL`] passed without a read.
 fn poll_shown(app: &mut Tern) {
 	let now = Instant::now();
-	let lent = crate::filetree::lend::lent_to(&app.session).cloned();
 	for root in shown_roots(app) {
 		let Some(repo) = app.session.repos.get(&root) else {
 			continue;
 		};
 		#[cfg(native)]
-		let watched = lent.as_ref() == Some(&root) || app.session.gitwatch.covers(&root);
-		#[cfg(not(native))]
-		let watched = lent.as_ref() == Some(&root);
-		let unwatched = !watched
-			|| repo
+		if app.session.gitwatch.covers(&root)
+			&& repo
 				.status_read()
 				.at
-				.is_none_or(|at| now.saturating_duration_since(at) >= WATCHED_POLL);
-		if unwatched && repo.poll_due(now) {
+				.is_some_and(|at| now.saturating_duration_since(at) < WATCHED_POLL)
+		{
+			continue;
+		}
+		if repo.poll_due(now) {
 			app.session.repos.refresh(&root);
 		}
 	}
@@ -1498,8 +1492,13 @@ fn followed(app: &Tern) -> (Option<Place>, bool) {
 	}
 }
 
-/// `git wait` without a block and `files page` wait for discovery, then
-/// for the followed repository's first read. A miss or failure is final.
+/// Whether discovery finished; Files can offer Git views without opening one.
+pub(super) fn focused_discovered(app: &Tern) -> bool {
+	!followed(app).1
+}
+
+/// `git wait` without a block waits for discovery and the repository's
+/// first read. A miss or failure is final.
 pub(super) fn focused_settled(app: &Tern) -> bool {
 	let (root, finding) = followed(app);
 	if finding {

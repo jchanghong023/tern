@@ -11,7 +11,15 @@ stage=$(realpath -e -- "$1")
 sysroot=$(realpath -e -- "$CENTOS7_CACHE/sysroot")
 [[ $stage != / && $sysroot != / && $stage != "$sysroot" && $stage != "$sysroot/"* && $sysroot != "$stage/"* ]] ||
     fail 'staging and sysroot must be separate trees'
-[[ $stage != *:* && -f $stage/run.csh ]] || fail 'expected a bundle with run.csh and no colon in its path'
+[[ $stage != *:* ]] || fail 'bundle path cannot contain a colon'
+for script in run.csh run-fast.csh run-safe.csh diagnose.csh bin/launch.sh bin/with-xdg-runtime.sh; do
+    [[ -f $stage/$script && -x $stage/$script && ! -L $stage/$script ]] ||
+        fail "missing executable bundle script: $script"
+done
+for file in diagnose.sh README.md; do
+    [[ -f $stage/$file && -r $stage/$file && ! -L $stage/$file ]] ||
+        fail "missing readable bundle file: $file"
+done
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT

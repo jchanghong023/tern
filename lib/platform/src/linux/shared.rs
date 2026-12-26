@@ -639,7 +639,7 @@ impl Shared {
 		let now = now();
 		let mut due = self.seat.repeat.get().map(|r| r.due);
 		for win in self.windows.borrow().iter() {
-			if let Some(at) = win.due() {
+			if let Some(at) = win.due(now) {
 				due = Some(due.map_or(at, |d: f64| d.min(at)));
 			}
 		}

@@ -40,12 +40,12 @@ use x11rb::{
 	wrapper::ConnectionExt as _,
 };
 
-use super::{Conn, raw};
+use super::{Centos7Mode, Conn, pacing::Pacing, raw};
 use crate::{
-	Backdrop, Chrome, Cursor, DRect, DSize, DVec2, Decorations, KeepAwake, Level, WindowOptions,
-	app_identity,
+	Backdrop, Chrome, Cursor, DRect, DSize, DVec2, Decorations, Event, KeepAwake, Key, Level,
+	WindowOptions, app_identity,
 	linux::{
-		GpuSurface,
+		GpuSurface, now,
 		window::{Edge, States, Win, outward},
 	},
 };
@@ -137,6 +137,8 @@ pub struct Toplevel {
 	last_frame:   Cell<f64>,
 	/// Seconds between refreshes of the monitor it is on.
 	period:       Cell<f64>,
+	/// Extra pacing for the opted-in legacy X11 paths.
+	pacing:       Option<Pacing>,
 	/// Its `_NET_WM_SYNC_REQUEST_COUNTER`, when the server has SYNC.
 	counter:      Option<u32>,
 	/// The value the window manager asked for, waiting for the configure
@@ -346,6 +348,7 @@ impl Toplevel {
 			origin: Cell::new((0, 0)),
 			last_frame: Cell::new(f64::NEG_INFINITY),
 			period: Cell::new(1.0 / 60.0),
+			pacing: Pacing::new(Centos7Mode::current()),
 			counter,
 			sync_asked: Cell::new(None),
 			sync_pending: Cell::new(None),
@@ -383,6 +386,7 @@ impl Toplevel {
 			connection: raw(self.x.xcb),
 			screen:     self.x.screen as i32,
 			window:     NonZeroU32::new(self.window).expect("X window ids are never 0"),
+			wire_paced: self.x.wire_paced,
 		}
 	}
 
@@ -686,6 +690,46 @@ impl Toplevel {
 	}
 
 	// ------------------------------------------------------------ frames
+
+	/// Whether geometry changes wait for the next paced frame.
+	pub const fn coalesces_frames(&self) -> bool {
+		self.pacing.is_some()
+	}
+
+	/// Prioritizes direct key feedback (including IME), not scroll or zoom
+	/// chords.
+	pub fn note_input(&self, event: &Event) {
+		if let Some(pacing) = &self.pacing
+			&& (matches!(event, Event::Text(_) | Event::Preedit { .. })
+				|| matches!(event, Event::Key { key, mods, down: true, .. }
+					if !mods.primary && !mods.secondary && !matches!(key, Key::Other(_) | Key::F(_))))
+		{
+			pacing.typed(now());
+		}
+	}
+
+	/// The compatibility deadline, if enabled. Explicit display sync and the
+	/// configured frame ceiling still bound how quickly any frame can start.
+	pub fn compatibility_due(&self, now: f64, paced: bool, limit: Option<f64>) -> Option<f64> {
+		let pacing = self.pacing.as_ref()?;
+		let cap_period = limit
+			.filter(|hz| hz.is_finite() && *hz > 0.0)
+			.map_or(0.0, f64::recip);
+		let period = self.period.get();
+		let minimum = if paced {
+			cap_period.max(f64::from(crate::refreshes_per_frame(period.recip(), limit)) * period)
+		} else {
+			cap_period.max(1.0 / 120.0)
+		};
+		Some(pacing.due(now, minimum))
+	}
+
+	/// Measures the synchronous work, including coalesced size changes.
+	pub fn measure_frame(&self, start: f64) {
+		if let Some(pacing) = &self.pacing {
+			pacing.finished(start, now() - start);
+		}
+	}
 
 	/// Re-reads the refresh period of the monitor the window is on.
 	pub fn update_period(&self) {

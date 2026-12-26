@@ -724,6 +724,8 @@ pub enum SurfaceTarget {
 		screen:     i32,
 		/// The window.
 		window:     std::num::NonZeroU32,
+		/// The compatibility package paces software uploads on this connection.
+		wire_paced: bool,
 	},
 	/// An `ANativeWindow`.
 	#[cfg(target_os = "android")]

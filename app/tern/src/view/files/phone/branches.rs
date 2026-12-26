@@ -481,13 +481,10 @@ type LiftItem = (String, Icon, bool, Rc<dyn Fn(&mut Tern)>);
 
 /// The long-press menu of a ref.
 pub fn lift_items(app: &Tern, target: &Target) -> Vec<LiftItem> {
-	let current = app
-		.session
-		.files
-		.root()
-		.and_then(|r| r.summary.as_ref())
-		.and_then(|s| s.branch.clone())
-		.unwrap_or_else(|| String::from("HEAD"));
+	let current = super::active_git(app)
+		.and_then(|place| app.session.repos.get(place))
+		.and_then(|repo| repo.snap.head.branch())
+		.unwrap_or("HEAD");
 	let mut v: Vec<LiftItem> = Vec::new();
 	match target {
 		Target::Branch { name, current: false } | Target::Remote(name) => {

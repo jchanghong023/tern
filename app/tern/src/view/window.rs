@@ -1714,7 +1714,6 @@ impl Doc for Tern {
 		// The banners' clocks run while the window is in front.
 		super::banners::rearm(self);
 		if focused {
-			crate::filetree::refresh_status(&self.session);
 			super::git::window_focus(self, true);
 			#[cfg(target_os = "macos")]
 			{

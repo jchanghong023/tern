@@ -37,6 +37,7 @@ mod cursor;
 pub mod data;
 mod ime;
 mod input;
+mod pacing;
 mod toplevel;
 
 use std::{
@@ -50,6 +51,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
+pub use pacing::Centos7Mode;
 pub use toplevel::Toplevel;
 use x11rb::{
 	connection::{Connection as _, RequestConnection as _},
@@ -75,6 +77,8 @@ use super::{
 	window::Win,
 };
 use crate::{App, DRect, DVec2, Display, HostError, WindowOptions};
+
+const CENTOS7_CORE: bool = option_env!("TERN_CENTOS7_X11_CORE").is_some();
 
 x11rb::atom_manager! {
 	/// The atoms the host speaks, interned once.
@@ -215,6 +219,8 @@ pub struct Conn {
 	pub screensaver: bool,
 	/// The SHAPE extension sets input shapes (click-through windows).
 	pub shape:       bool,
+	/// The compatibility package paces software uploads on servers without Present.
+	wire_paced:      bool,
 	/// Events read while waiting for another one ([`Conn::wait_for`]).
 	backlog:         RefCell<VecDeque<Event>>,
 	/// Atoms interned by name after start ([`Conn::atom`]).
@@ -274,6 +280,12 @@ impl Conn {
 			.ok()
 			.flatten()
 			.is_some();
+		let wire_paced = Centos7Mode::current() != Centos7Mode::Safe
+			&& xcb
+				.query_extension(b"Present")
+				.ok()
+				.and_then(|cookie| cookie.reply().ok())
+				.is_some_and(|reply| !reply.present);
 		let input = Input::new(xcb, root)?;
 		let x = Self {
 			xcb,
@@ -293,6 +305,7 @@ impl Conn {
 			sync,
 			screensaver,
 			shape,
+			wire_paced,
 			backlog: RefCell::new(VecDeque::new()),
 			interned: RefCell::new(HashMap::new()),
 		};
@@ -801,10 +814,18 @@ pub fn run(options: &WindowOptions, app: Box<dyn App>) -> ! {
 	// instance still starts; they wait for it.
 	let waker = Arc::clone(&shared.waker);
 	crate::instance::set_waker(move || waker.send(Message::SecondInstance));
+	let coalesce = Centos7Mode::current() != Centos7Mode::Safe;
 	loop {
 		let span = tracing::trace_span!("dispatch").entered();
+		let batch_end = coalesce.then(|| Instant::now() + Duration::from_millis(4));
 		while let Some(event) = x.next_event() {
 			x.handle(&shared, event);
+			// Keep input ordered, but don't let a busy X connection starve
+			// worker wakes or the frame that shows the accumulated changes.
+			if batch_end.is_some_and(|end| Instant::now() >= end) {
+				shared.deliver();
+				break;
+			}
 		}
 		shared.service();
 		drop(span);

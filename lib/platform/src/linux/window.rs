@@ -363,6 +363,9 @@ impl Win {
 		let server = &self.shared.server;
 		let callback = crate::window_commands::Callback::enter();
 		let drag = self.shared.drop.begin(&event);
+		if let Some(toplevel) = self.x11() {
+			toplevel.note_input(&event);
+		}
 		let consumed = client.app.event(&mut client.host, event);
 		if drag {
 			server.drop_answered(self, self.shared.drop.end());
@@ -591,17 +594,29 @@ impl Win {
 		native!(&self.native, part => part.scale(self))
 	}
 
-	/// Tells the app the new size and scale (once configured, when they
-	/// changed), then renders synchronously so the server's configure is
-	/// answered with a matching frame.
+	/// Delivers the initial size synchronously. In compatibility mode,
+	/// subsequent X11 changes are applied together at the next due frame.
 	pub fn notify_resize(&self) {
 		if !self.configured.get() || !self.attached.get() {
 			return;
 		}
+		if self.coalesces_resize() {
+			return;
+		}
+		if self.deliver_resize() {
+			self.run_frame();
+		}
+	}
+
+	fn coalesces_resize(&self) -> bool {
+		self.delivered.get().is_some() && self.x11().is_some_and(x11::Toplevel::coalesces_frames)
+	}
+
+	fn deliver_resize(&self) -> bool {
 		self.sync();
 		let (size, scale) = (self.size.get(), self.scale());
 		if self.delivered.get() == Some((size, scale)) {
-			return;
+			return false;
 		}
 		native!(&self.native, part => part.resized(self, size, scale));
 		if self
@@ -609,11 +624,11 @@ impl Win {
 			.is_none()
 		{
 			self.queued.borrow_mut().push(Queued::Resize);
-			return;
+			return false;
 		}
 		self.delivered.set(Some((size, scale)));
 		self.webviews.rescale(self);
-		self.run_frame();
+		true
 	}
 
 	// ------------------------------------------------------------ frames
@@ -649,20 +664,27 @@ impl Win {
 
 	/// When the loop must run this window next (`None`: when an event
 	/// arrives).
-	pub fn due(&self) -> Option<f64> {
-		let own = self.own_due();
+	pub fn due(&self, now: f64) -> Option<f64> {
+		let own = self.own_due(now);
 		match (own, self.webviews.due()) {
 			(Some(a), Some(b)) => Some(a.min(b)),
 			(a, b) => a.or(b),
 		}
 	}
 
+	/// A resize can make a frame necessary without a separate app request.
+	fn wants_frame(&self) -> bool {
+		self.frame_wanted.get()
+			|| (self.coalesces_resize()
+				&& self.delivered.get() != Some((self.size.get(), self.scale())))
+	}
+
 	/// When the window's own frames and timers must run next.
-	fn own_due(&self) -> Option<f64> {
+	fn own_due(&self, now: f64) -> Option<f64> {
 		if !self.configured.get() || self.states.get().suspended {
 			return self.deadline.get();
 		}
-		let frame = self.frame_wanted.get().then(|| self.frame_due());
+		let frame = self.wants_frame().then(|| self.frame_due(now));
 		match (frame, self.deadline.get()) {
 			(Some(a), Some(b)) => Some(a.min(b)),
 			(a, b) => a.or(b),
@@ -694,18 +716,28 @@ impl Win {
 
 	/// When a wanted frame may run: at the server's pace, or unpaced as soon
 	/// as the cap allows.
-	fn frame_due(&self) -> f64 {
+	fn frame_due(&self, now: f64) -> f64 {
 		let limit = self.frame_limit.get();
-		if self.paced.get() {
+		if let Some(due) = self.compatibility_due(now) {
+			due
+		} else if self.paced.get() {
 			native!(&self.native, part => part.frame_due(limit))
 		} else {
 			self.unpaced.due(limit)
 		}
 	}
 
+	fn compatibility_due(&self, now: f64) -> Option<f64> {
+		self
+			.x11()?
+			.compatibility_due(now, self.paced.get(), self.frame_limit.get())
+	}
+
 	/// Whether a wanted frame may run now ([`Self::frame_due`]).
 	fn frame_ready(&self, now: f64) -> bool {
-		if self.paced.get() {
+		if let Some(due) = self.compatibility_due(now) {
+			now >= due
+		} else if self.paced.get() {
 			native!(&self.native, part => part.frame_ready(now, self.frame_limit.get()))
 		} else {
 			now >= self.unpaced.due(self.frame_limit.get())
@@ -719,7 +751,7 @@ impl Win {
 			self.deadline.set(None);
 			self.frame_wanted.set(true);
 		}
-		if self.frame_wanted.get() && self.frame_ready(now) {
+		if self.wants_frame() && self.frame_ready(now) {
 			self.run_frame();
 		}
 		self.webviews.service(self, now);
@@ -732,8 +764,14 @@ impl Win {
 		if !self.configured.get() || !self.attached.get() || self.states.get().suspended {
 			return;
 		}
-		self.frame_wanted.set(false);
 		let start = now();
+		if self.coalesces_resize() {
+			self.deliver_resize();
+			if !self.attached.get() {
+				return;
+			}
+		}
+		self.frame_wanted.set(false);
 		if !self.paced.get() {
 			self.unpaced.ran(start, self.frame_limit.get());
 		}
@@ -754,6 +792,9 @@ impl Win {
 		// present), committed once for the window's commit that ends it.
 		self.webviews.flush();
 		native!(&self.native, part => part.end_frame());
+		if let Some(toplevel) = self.x11() {
+			toplevel.measure_frame(start);
+		}
 	}
 
 	/// Changes that wait for the window's next commit (web view geometry)

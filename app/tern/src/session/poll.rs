@@ -208,9 +208,9 @@ impl Session {
 						#[cfg(native)]
 						if local {
 							self.git.refresh(&pane.dir.path);
-							self.command_refresh.queue(&pane.dir.path, cfg!(hosts));
 							#[cfg(hosts)]
 							{
+								self.command_refresh.queue(&pane.dir.path);
 								// It may also have made or removed a checkout.
 								self.checkout_epoch += 1;
 							}
@@ -327,7 +327,6 @@ impl Session {
 						#[cfg(native)]
 						if local && end.is_some() {
 							self.git.refresh(&pane.dir.path);
-							self.command_refresh.queue(&pane.dir.path, false);
 						}
 						// With a prompt waiting, the agent is about to work
 						// again: the turn that ended is not the one asked for.

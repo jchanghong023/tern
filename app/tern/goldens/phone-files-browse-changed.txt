@@ -9,5 +9,6 @@ files fixture git
 ready
 files page
 click .fb-seg button[data-m=changed]
+git wait
 wait 500
 shot phone-files-browse-changed

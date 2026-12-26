@@ -1677,6 +1677,7 @@ fn a_reconnect_asks_a_files_engine_again_for_its_root_and_an_unanswered_resoluti
 
 	let sent = Arc::new(Mutex::new(Vec::new()));
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(1, wire::VERSION, None);
 	let tree = Client::from_shared(Arc::clone(&shared)).fs_session();
 	let sent_fs = || -> Vec<fs::Request> {
 		let mut sent = sent.lock();
@@ -1701,7 +1702,17 @@ fn a_reconnect_asks_a_files_engine_again_for_its_root_and_an_unanswered_resoluti
 	let resolved = fs::Event::Resolved { dir: PathBuf::from("/h/src"), root: PathBuf::from("/h") };
 	shared.apply(Reply::Fs { id: tree.id, event: resolved });
 	shared.reconnected();
-	assert_eq!(sent_fs(), [open], "the answered resolution stays answered");
+	assert_eq!(sent_fs(), [open.clone()], "the answered resolution stays answered");
+
+	shared.welcomed(1, wire::FILES_BROWSE_LEVEL - 1, None);
+	shared.reconnected();
+	assert!(sent_fs().is_empty(), "a legacy host must not open the tree");
+	assert!(matches!(tree.try_recv(), Some(fs::Event::Resolved { .. })));
+	assert!(matches!(tree.try_recv(), Some(fs::Event::Opened { error: Some(_), repo: None, .. })));
+
+	shared.welcomed(1, wire::VERSION, None);
+	shared.reconnected();
+	assert_eq!(sent_fs(), [open], "a compatible host can reopen the tree");
 }
 
 /// A daemon keeps what a window offered per connection: a reconnected

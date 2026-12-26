@@ -131,7 +131,7 @@ impl super::Session {
 				Ok(Outcome::Moved { branch, commits }) => {
 					tracing::info!(commits, "default branch fast-forwarded");
 					self.fast_forward.told.remove(&root);
-					self.command_refresh.queue(&root, true);
+					self.command_refresh.queue(&root);
 					self.git.refresh(&root);
 					self.out.toasts.push(super::Toast {
 						level: ToastLevel::Info,

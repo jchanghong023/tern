@@ -989,7 +989,6 @@ pub(super) fn builtin_name(value: Builtin) -> std::borrow::Cow<'static, str> {
 	match value {
 		Builtin::Cwd => tr!("widgets.builtin_names.cwd"),
 		Builtin::Git => tr!("widgets.builtin_names.git"),
-		Builtin::Lsp => tr!("widgets.builtin_names.lsp"),
 		Builtin::Run => tr!("widgets.builtin_names.run"),
 		Builtin::Lines => tr!("widgets.builtin_names.lines"),
 		Builtin::Size => tr!("widgets.builtin_names.size"),
@@ -1012,7 +1011,6 @@ fn builtin_about(value: Builtin) -> std::borrow::Cow<'static, str> {
 	match value {
 		Builtin::Cwd => tr!("widgets.builtin_descriptions.cwd"),
 		Builtin::Git => tr!("widgets.builtin_descriptions.git"),
-		Builtin::Lsp => tr!("widgets.builtin_descriptions.lsp"),
 		Builtin::Run => tr!("widgets.builtin_descriptions.run"),
 		Builtin::Lines => tr!("widgets.builtin_descriptions.lines"),
 		Builtin::Size => tr!("widgets.builtin_descriptions.size"),

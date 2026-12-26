@@ -4,7 +4,7 @@
 //! resizable strip, Home to the pane's working directory, interactive
 //! breadcrumbs + editable path bar, live Preview & Inspector,
 //! Space full-pane Quick Look, multi-select, batch file ops & undo, recursive
-//! search, git status badges, drag and drop) with Tern's full
+//! search, drag and drop) with Tern's full
 //! `stencil-editor` preview stack.
 
 mod backend;

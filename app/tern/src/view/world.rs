@@ -1846,12 +1846,7 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	let settings = if headless {
 		// Goldens are written against the default layout (tiles) and pick
 		// others with `layout`.
-		Settings {
-			// A scenario opts in explicitly when it needs a host's installed
-			// server.
-			lsp: crate::settings::lsp::LspSettings { enabled: false, ..Default::default() },
-			..Settings::default()
-		}
+		Settings::default()
 	} else {
 		Settings::load()
 	};

@@ -285,8 +285,7 @@ fn wait_for_plugins(app: &mut Tern, block: u64, anchor: gfx::Rect, seq: u64) {
 }
 
 fn request(app: &mut Tern, block: u64, doc: u64, byte: usize, anchor: gfx::Rect, seq: u64) {
-	if !app.session.settings.lsp.enabled
-		|| !app.session.settings.lsp.hover
+	if !super::SERVER_ENABLED
 		|| !app.files.lsp.capabilities(doc).is_some_and(|c| c.hover)
 		|| !app.files.client.lsp_synced(doc)
 	{

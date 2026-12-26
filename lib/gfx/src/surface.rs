@@ -200,6 +200,8 @@ impl Surface {
 	/// `connection` (its `xcb_connection_t`, the one the device was opened
 	/// on: [`Gpu::new_on_xcb`]). A window of a 32-bit visual gets a
 	/// translucent swapchain where the driver offers premultiplied alpha.
+	/// `wire_paced` is for the compatibility package's software driver on
+	/// X servers without Present, where acquire can wait for a WAN upload.
 	///
 	/// # Safety
 	///
@@ -214,11 +216,12 @@ impl Surface {
 		connection: NonNull<c_void>,
 		screen: i32,
 		window: NonZeroU32,
+		wire_paced: bool,
 	) -> Result<Self, Error> {
 		// SAFETY: the caller guarantees both are live and outlive the surface.
 		let inner = unsafe {
 			gpu.device
-				.surface(SurfaceTarget::Xcb { connection, screen, window })
+				.surface(SurfaceTarget::Xcb { connection, screen, window, wire_paced })
 		}?;
 		Self::new(inner)
 	}

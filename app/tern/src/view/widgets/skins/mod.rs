@@ -43,7 +43,6 @@ pub const fn styles(kind: Kind<'_>) -> &'static [StyleDef] {
 		Kind::Builtin(b) => match b {
 			Builtin::Cwd => cwd::STYLES,
 			Builtin::Git => git::STYLES,
-			Builtin::Lsp => const { &[Style::Text.def()] },
 			Builtin::Run => run::STYLES,
 			Builtin::Lines => lines::STYLES,
 			Builtin::Size => size::STYLES,
@@ -73,7 +72,6 @@ pub fn face(cx: &Cx<'_>, placed: &Placed) -> Option<Face> {
 		Kind::Builtin(b) => match b {
 			Builtin::Cwd => cwd::face(cx, style),
 			Builtin::Git => git::face(cx, style),
-			Builtin::Lsp => generic(cx, b, style),
 			Builtin::Run => run::face(cx, style),
 			Builtin::Lines => lines::face(cx, style),
 			Builtin::Size => size::face(cx, style),

@@ -215,13 +215,18 @@ use super::*;
 /// ([`Request::HistoryPage`]'s and [`Reply::History`]'s `request`).
 /// 98: why omp gave no usage report comes typed, for the window to word
 /// ([`super::super::omp::OmpFailure`], [`OMP_FAILURE_LEVEL`]).
+/// 99: Files opens no longer produce Git status events
+/// ([`FILES_BROWSE_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
-/// relying on new behavior, never a gate: peers of different levels serve
-/// each other, skipping what they do not know (the compatibility notes in
-/// `proto/daemon.proto`), and a window compares the daemon's to tell the
-/// user it is behind.
-pub const VERSION: u32 = 98;
+/// relying on new behavior. Peers of different levels still serve each other
+/// (see `proto/daemon.proto`); individual operations may require a newer peer.
+pub const VERSION: u32 = 99;
+
+/// The first level whose Files browser neither waits for nor runs Git status.
+/// Root discovery is unchanged, but opening a tree requires both peers to
+/// support browsing without a status stream.
+pub const FILES_BROWSE_LEVEL: u32 = 99;
 
 /// The first level whose windows read
 /// [`OmpFailure::Failed`](super::super::omp::OmpFailure::Failed) and

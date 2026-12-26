@@ -29,7 +29,6 @@ use stencil_hash::HashMap;
 use crate::{
 	listing::{Flags, Kind, Listing},
 	sort,
-	status::{Status, StatusDelta, StatusMap},
 };
 
 /// A generation no [`Tree`] or [`Flat`] in the process has had: a front end
@@ -111,10 +110,6 @@ struct Node {
 	flags:      Flags,
 	/// [`Bits`].
 	bits:       u8,
-	/// Own git status.
-	status:     Status,
-	/// Strongest status at or below it (folders).
-	agg:        Status,
 }
 
 /// What a merge changed.
@@ -144,12 +139,8 @@ pub struct Tree {
 	errors:       HashMap<NodeIx, String>,
 	/// Places in their folder's manual order ([`Self::set_ranks`]).
 	ranks:        HashMap<NodeIx, u32>,
-	/// Git status of every changed path (paths relative to the root).
-	status:       StatusMap,
 	/// Bumps on every change.
 	generation:   u64,
-	/// Scratch path buffer.
-	scratch:      Vec<u8>,
 }
 
 impl Default for Tree {
@@ -176,8 +167,6 @@ impl Tree {
 			load:       Load::Unloaded,
 			flags:      Flags(0),
 			bits:       Bits::OPEN,
-			status:     Status::Clean,
-			agg:        Status::Clean,
 		};
 		Self {
 			nodes:        vec![root],
@@ -188,9 +177,7 @@ impl Tree {
 			kid_garbage:  0,
 			errors:       HashMap::default(),
 			ranks:        HashMap::default(),
-			status:       StatusMap::default(),
 			generation:   next_generation(),
-			scratch:      Vec::new(),
 		}
 	}
 
@@ -199,7 +186,7 @@ impl Tree {
 		NodeIx(0)
 	}
 
-	/// Bumps on every change (merges, status, open state).
+	/// Bumps on every change (merges, open state).
 	pub const fn generation(&self) -> u64 {
 		self.generation
 	}
@@ -322,24 +309,9 @@ impl Tree {
 		self.nodes[ix.at()].bits & Bits::CUT != 0
 	}
 
-	/// Its own git status.
-	pub fn status(&self, ix: NodeIx) -> Status {
-		self.nodes[ix.at()].status
-	}
-
-	/// The strongest git status at or below it.
-	pub fn aggregate(&self, ix: NodeIx) -> Status {
-		self.nodes[ix.at()].agg
-	}
-
 	/// Why listing it failed.
 	pub fn error(&self, ix: NodeIx) -> Option<&str> {
 		self.errors.get(&ix).map(String::as_str)
-	}
-
-	/// The status map (paths relative to the root).
-	pub const fn statuses(&self) -> &StatusMap {
-		&self.status
 	}
 
 	/// Whether `ancestor` is `ix` or one of its folders.
@@ -509,12 +481,6 @@ impl Tree {
 			let n = &self.nodes[dir.at()];
 			(n.kids_start as usize, n.kids_len as usize)
 		};
-		let mut path = std::mem::take(&mut self.scratch);
-		self.rel_path(dir, &mut path);
-		if !path.is_empty() {
-			path.push(b'/');
-		}
-		let base = path.len();
 		let start = self.kids.len();
 		let (mut i, mut j) = (0, 0);
 		while i < old_len || j < listing.len() {
@@ -535,14 +501,6 @@ impl Tree {
 				},
 				std::cmp::Ordering::Greater => {
 					let e = listing.get(j);
-					path.truncate(base);
-					path.extend_from_slice(e.name);
-					let status = self.status.own(&path);
-					let agg = if e.kind.is_dir() {
-						self.status.aggregate(&path)
-					} else {
-						status
-					};
 					let ix = self.alloc_from(&mut reusable, Node {
 						parent: dir,
 						name_off: 0,
@@ -558,8 +516,6 @@ impl Tree {
 						load: Load::Unloaded,
 						flags: e.flags,
 						bits: 0,
-						status,
-						agg,
 					});
 					self.set_name(ix, e.name);
 					self.kids.push(ix);
@@ -580,7 +536,6 @@ impl Tree {
 				},
 			}
 		}
-		self.scratch = path;
 		reusable.append(&mut self.free);
 		self.free = reusable;
 		let node = &mut self.nodes[dir.at()];
@@ -613,58 +568,6 @@ impl Tree {
 		self.generation = next_generation();
 	}
 
-	/// Applies a status delta: updates the map and every listed node it
-	/// names.
-	pub fn apply_status(&mut self, delta: &StatusDelta) {
-		self.status.apply(delta);
-		for (path, status) in &delta.changed {
-			if let Some(ix) = self.resolve(path) {
-				self.nodes[ix.at()].status = *status;
-				if !self.kind(ix).is_dir() {
-					self.nodes[ix.at()].agg = *status;
-				}
-			}
-		}
-		for (path, _) in &delta.dirs {
-			if let Some(ix) = self.resolve(path) {
-				self.restatus(ix);
-			}
-		}
-		for (path, status) in &delta.aggregates {
-			if let Some(ix) = self.resolve(path) {
-				self.nodes[ix.at()].agg = *status;
-			}
-		}
-		self.generation = next_generation();
-	}
-
-	/// Replaces every status (a new repository, or none).
-	pub fn set_statuses(&mut self, map: StatusMap) {
-		self.status = map;
-		self.restatus(self.root());
-		self.generation = next_generation();
-	}
-
-	/// Re-reads `ix`'s subtree's statuses from the map.
-	fn restatus(&mut self, ix: NodeIx) {
-		let mut stack = vec![ix];
-		let mut path = Vec::new();
-		while let Some(at) = stack.pop() {
-			self.rel_path(at, &mut path);
-			let own = self.status.own(&path);
-			let dir = self.kind(at).is_dir();
-			let agg = if dir {
-				self.status.aggregate(&path)
-			} else {
-				own
-			};
-			let node = &mut self.nodes[at.at()];
-			node.status = own;
-			node.agg = agg;
-			stack.extend_from_slice(self.kids(at));
-		}
-	}
-
 	/// Heap bytes held, per part: `(nodes, names, kids)`.
 	pub const fn bytes(&self) -> (usize, usize, usize) {
 		(
@@ -686,12 +589,9 @@ impl Tree {
 
 	/// Builds a fully open tree of `paths` (relative, `/`-separated, with
 	/// whether each is a folder): the filter's results with their
-	/// ancestors. Statuses come from `status`. Also returns each path's
-	/// node, in order (no second lookup per match).
-	pub fn from_paths<'a>(
-		paths: impl IntoIterator<Item = (&'a [u8], bool)>,
-		status: &StatusMap,
-	) -> (Self, Vec<NodeIx>) {
+	/// ancestors. Also returns each path's node, in order (no second lookup
+	/// per match).
+	pub fn from_paths<'a>(paths: impl IntoIterator<Item = (&'a [u8], bool)>) -> (Self, Vec<NodeIx>) {
 		let mut tree = Self::new();
 		let mut kids: Vec<Vec<NodeIx>> = vec![Vec::new()];
 		let mut index: HashMap<(NodeIx, &'a [u8]), NodeIx> = HashMap::default();
@@ -703,16 +603,12 @@ impl Tree {
 				.split(|&c| c == b'/')
 				.filter(|p| !p.is_empty())
 				.peekable();
-			let mut end = 0;
 			while let Some(part) = parts.next() {
-				end += part.len() + usize::from(end > 0);
 				let dir = parts.peek().is_some() || is_dir;
 				if let Some(&ix) = index.get(&(at, part)) {
 					at = ix;
 					continue;
 				}
-				let rel = &path[..end];
-				let own = status.own(rel);
 				let ix = tree.alloc(Node {
 					parent:     at,
 					name_off:   0,
@@ -736,8 +632,6 @@ impl Tree {
 						0
 					}),
 					bits:       Bits::OPEN,
-					status:     own,
-					agg:        if dir { status.aggregate(rel) } else { own },
 				});
 				tree.set_name(ix, part);
 				index.insert((at, part), ix);
@@ -1504,29 +1398,6 @@ mod tests {
 	}
 
 	#[test]
-	fn status_reaches_new_and_listed_nodes() {
-		let mut tree = Tree::new();
-		tree.set_statuses(StatusMap::build([(&b"src/a.rs"[..], Status::Modified, false)]));
-		tree.merge(tree.root(), &listing(&[("src", true), ("new", true)]));
-		let src = tree.resolve(b"src").unwrap();
-		assert_eq!(tree.aggregate(src), Status::Modified);
-		tree.merge(src, &listing(&[("a.rs", false), ("b.rs", false)]));
-		assert_eq!(tree.status(tree.resolve(b"src/a.rs").unwrap()), Status::Modified);
-		let old = tree.statuses().clone();
-		let new = StatusMap::build([
-			(&b"src/b.rs"[..], Status::Staged, false),
-			(&b"new"[..], Status::Untracked, true),
-		]);
-		tree.apply_status(&old.diff(&new));
-		assert_eq!(tree.status(tree.resolve(b"src/a.rs").unwrap()), Status::Clean);
-		assert_eq!(tree.status(tree.resolve(b"src/b.rs").unwrap()), Status::Staged);
-		assert_eq!(tree.aggregate(src), Status::Staged);
-		let fresh = tree.resolve(b"new").unwrap();
-		tree.merge(fresh, &listing(&[("x", false)]));
-		assert_eq!(tree.status(tree.resolve(b"new/x").unwrap()), Status::Untracked);
-	}
-
-	#[test]
 	fn filter_trees_hold_matches_and_their_folders_in_order() {
 		let paths = [
 			(&b"src/view/b.rs"[..], false),
@@ -1534,7 +1405,7 @@ mod tests {
 			(&b"Cargo.toml"[..], false),
 			(&b"src/view"[..], true),
 		];
-		let (tree, nodes) = Tree::from_paths(paths, &StatusMap::default());
+		let (tree, nodes) = Tree::from_paths(paths);
 		let mut flat = Flat::default();
 		flat.rebuild(&tree, View { compact: false, ..View::default() });
 		assert_eq!(names(&tree, &flat), ["src", "  view", "    b.rs", "  a.rs", "Cargo.toml"]);

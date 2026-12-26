@@ -16,13 +16,11 @@ use std::path::{Path, PathBuf};
 
 use prost::Message as _;
 use stencil_os::{path::from_vec, trash::Trashed};
-use stencil_vcs::WorktreeSummary;
 
 use crate::{
 	listing::{Flags, Kind, Listing},
 	ops::{Op, Outcome, UndoRecord},
 	pb,
-	status::{Status, StatusDelta},
 };
 
 /// A path below the root: raw bytes, `/`-separated, empty for the root.
@@ -115,11 +113,8 @@ pub enum Request {
 	/// New listing and index options.
 	SetOpts(Opts),
 	/// The pane showed (`true`) or hid: hidden, the watcher stops after a
-	/// grace period and git status pauses.
+	/// grace period.
 	Shown(bool),
-	/// Re-reads git status (window focus, a command finished) once the
-	/// watcher's report of the same change could join, 300 ms on.
-	Refresh,
 	/// Watch for changes (`true`, the default) or poll shown folders every
 	/// few seconds instead (volumes whose events can't be trusted).
 	Watch(bool),
@@ -179,16 +174,6 @@ pub enum Event {
 		dir:   RelPath,
 		/// The OS's message.
 		error: String,
-	},
-	/// A git status run finished: what changed since the last one (the
-	/// first after `Opened` is relative to nothing).
-	Status {
-		/// The changes (often none).
-		delta:   StatusDelta,
-		/// The branch, upstream distance and counts (the header's git part).
-		summary: WorktreeSummary,
-		/// How long `git status` took.
-		ms:      f32,
 	},
 	/// Filter results for `generation` (each replaces the previous).
 	Matches {
@@ -367,30 +352,6 @@ impl From<pb::Kind> for Kind {
 			pb::Kind::SymlinkDir => Self::SymlinkDir,
 			pb::Kind::SymlinkFile => Self::SymlinkFile,
 			pb::Kind::Other => Self::Other,
-		}
-	}
-}
-
-impl From<Status> for pb::Status {
-	fn from(status: Status) -> Self {
-		match status {
-			Status::Clean => Self::Clean,
-			Status::Untracked => Self::Untracked,
-			Status::Staged => Self::Staged,
-			Status::Modified => Self::Modified,
-			Status::Conflicted => Self::Conflicted,
-		}
-	}
-}
-
-impl From<pb::Status> for Status {
-	fn from(status: pb::Status) -> Self {
-		match status {
-			pb::Status::Clean => Self::Clean,
-			pb::Status::Untracked => Self::Untracked,
-			pb::Status::Staged => Self::Staged,
-			pb::Status::Modified => Self::Modified,
-			pb::Status::Conflicted => Self::Conflicted,
 		}
 	}
 }
@@ -598,79 +559,6 @@ impl TryFrom<pb::Outcome> for Outcome {
 	}
 }
 
-impl From<&StatusDelta> for pb::StatusDelta {
-	fn from(delta: &StatusDelta) -> Self {
-		let changed = |list: &[(Vec<u8>, Status)]| {
-			list
-				.iter()
-				.map(|(path, status)| pb::status_delta::Changed {
-					path:   path.clone(),
-					status: pb::Status::from(*status) as i32,
-				})
-				.collect()
-		};
-		Self {
-			changed:    changed(&delta.changed),
-			dirs:       delta
-				.dirs
-				.iter()
-				.map(|(path, on)| pb::status_delta::Dir { path: path.clone(), on: *on })
-				.collect(),
-			aggregates: changed(&delta.aggregates),
-		}
-	}
-}
-
-impl TryFrom<pb::StatusDelta> for StatusDelta {
-	type Error = DecodeError;
-
-	fn try_from(pb: pb::StatusDelta) -> Result<Self, DecodeError> {
-		let changed = |list: Vec<pb::status_delta::Changed>| {
-			list
-				.into_iter()
-				.map(|c| Ok((c.path, Status::from(enum_of::<pb::Status>(c.status)?))))
-				.collect::<Result<_, DecodeError>>()
-		};
-		Ok(Self {
-			changed:    changed(pb.changed)?,
-			dirs:       pb.dirs.into_iter().map(|d| (d.path, d.on)).collect(),
-			aggregates: changed(pb.aggregates)?,
-		})
-	}
-}
-
-impl From<&WorktreeSummary> for pb::WorktreeSummary {
-	fn from(summary: &WorktreeSummary) -> Self {
-		Self {
-			branch:     summary.branch.clone(),
-			commit:     summary.commit.clone(),
-			upstream:   summary.upstream.clone(),
-			ahead:      summary.ahead,
-			behind:     summary.behind,
-			staged:     summary.staged,
-			modified:   summary.modified,
-			untracked:  summary.untracked,
-			conflicted: summary.conflicted,
-		}
-	}
-}
-
-impl From<pb::WorktreeSummary> for WorktreeSummary {
-	fn from(pb: pb::WorktreeSummary) -> Self {
-		Self {
-			branch:     pb.branch,
-			commit:     pb.commit,
-			upstream:   pb.upstream,
-			ahead:      pb.ahead,
-			behind:     pb.behind,
-			staged:     pb.staged,
-			modified:   pb.modified,
-			untracked:  pb.untracked,
-			conflicted: pb.conflicted,
-		}
-	}
-}
-
 impl From<&Match> for pb::Match {
 	fn from(m: &Match) -> Self {
 		Self { path: m.path.clone(), dir: m.dir, score: m.score }
@@ -709,7 +597,6 @@ impl From<&Request> for pb::Request {
 			}),
 			Request::SetOpts(opts) => Kind::SetOpts(pb::Opts::from(*opts)),
 			&Request::Shown(on) => Kind::Shown(request::Shown { on }),
-			Request::Refresh => Kind::Refresh(request::Refresh {}),
 			&Request::Watch(on) => Kind::Watch(request::Watch { on }),
 			Request::Close => Kind::Close(request::Close {}),
 		};
@@ -741,7 +628,6 @@ impl TryFrom<pb::Request> for Request {
 			},
 			Kind::SetOpts(m) => Self::SetOpts(m.into()),
 			Kind::Shown(m) => Self::Shown(m.on),
-			Kind::Refresh(_) => Self::Refresh,
 			Kind::Watch(m) => Self::Watch(m.on),
 			Kind::Close(_) => Self::Close,
 		})
@@ -775,11 +661,6 @@ impl From<&Event> for pb::Event {
 			Event::Failed { dir, error } => {
 				Kind::Failed(event::Failed { dir: dir.clone(), error: error.clone() })
 			},
-			Event::Status { delta, summary, ms } => Kind::Status(event::Status {
-				delta:   Some(pb::StatusDelta::from(delta)),
-				summary: Some(pb::WorktreeSummary::from(summary)),
-				ms:      *ms,
-			}),
 			Event::Matches { generation, items, total, indexed, done, ms } => {
 				Kind::Matches(event::Matches {
 					generation: *generation,
@@ -820,11 +701,6 @@ impl TryFrom<pb::Event> for Event {
 				removed: m.removed.into_iter().map(|r| (r.name, r.dir)).collect(),
 			},
 			Kind::Failed(m) => Self::Failed { dir: m.dir, error: m.error },
-			Kind::Status(m) => Self::Status {
-				delta:   required(m.delta)?.try_into()?,
-				summary: required(m.summary)?.into(),
-				ms:      m.ms,
-			},
 			Kind::Matches(m) => Self::Matches {
 				generation: m.generation,
 				items:      m.items.into_iter().map(Match::from).collect(),
@@ -940,6 +816,13 @@ pub fn join(root: &std::path::Path, rel: &[u8]) -> PathBuf {
 	}
 }
 
+/// The parent of a relative path (`b""` for a top-level path).
+pub fn parent(rel: &[u8]) -> &[u8] {
+	rel.iter()
+		.rposition(|&c| c == b'/')
+		.map_or_default(|at| &rel[..at])
+}
+
 /// `path` relative to `root` as raw bytes, when it is under it.
 pub fn rel_of(root: &std::path::Path, path: &std::path::Path) -> Option<RelPath> {
 	let rel = path.strip_prefix(root).ok()?;
@@ -1034,7 +917,6 @@ mod tests {
 			Request::SetOpts(Opts::default()),
 			Request::Shown(true),
 			Request::Shown(false),
-			Request::Refresh,
 			Request::Watch(false),
 			Request::Close,
 		];
@@ -1064,34 +946,6 @@ mod tests {
 				removed: Vec::new(),
 			},
 			Event::Failed { dir: b"x".to_vec(), error: "No permission".into() },
-			Event::Status {
-				delta:   StatusDelta {
-					changed:    vec![
-						(b"a.rs".to_vec(), Status::Modified),
-						(b"b.rs".to_vec(), Status::Clean),
-						(b"c.rs".to_vec(), Status::Conflicted),
-					],
-					dirs:       vec![(b"new".to_vec(), true), (b"old".to_vec(), false)],
-					aggregates: vec![(Vec::new(), Status::Modified), (b"src".to_vec(), Status::Staged)],
-				},
-				summary: WorktreeSummary {
-					branch:     Some("main".into()),
-					commit:     Some("abc".into()),
-					upstream:   Some("origin/main".into()),
-					ahead:      2,
-					behind:     1,
-					staged:     3,
-					modified:   1,
-					untracked:  4,
-					conflicted: 1,
-				},
-				ms:      12.5,
-			},
-			Event::Status {
-				delta:   StatusDelta::default(),
-				summary: WorktreeSummary::default(),
-				ms:      0.0,
-			},
 			Event::Matches {
 				generation: 2,
 				items:      vec![

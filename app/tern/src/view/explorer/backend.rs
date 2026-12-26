@@ -3,7 +3,7 @@
 //! Wraps `stencil_files::worker::Worker` (local host) or `FsSession` (remote
 //! daemon host) with `Opts { metadata: true, .. }`, providing:
 //! - Live-watched directory listings with full entry metadata (`size`, `mtime`,
-//!   `mode`, git status)
+//!   `mode`)
 //! - Ancestor chain listings for Finder Miller Columns mode
 //! - Recursive fuzzy filter/search via the engine's path index
 //! - Undoable file operations (`rename`, `create`, `move`, `copy`, `trash`,
@@ -17,7 +17,6 @@ use stencil_files::{
 	ops::{Op, Outcome, UndoRecord},
 	proto::{Change, Event, Match, Opts, Prio, RelPath, Request, join, rel_of},
 };
-use stencil_vcs::WorktreeSummary;
 
 use super::model::{EntryItem, columns_base};
 use crate::session::{
@@ -97,8 +96,6 @@ pub struct ExplorerBackend {
 	pub error:       Option<String>,
 	/// Git repository root (if `root` is inside one).
 	pub repo:        Option<PathBuf>,
-	/// Git worktree summary (branch, ahead/behind, counts).
-	pub git:         Option<WorktreeSummary>,
 	/// Whether filesystem events arrive live.
 	pub live:        bool,
 	/// Arena tree of listed folders under `root`.
@@ -113,7 +110,7 @@ pub struct ExplorerBackend {
 	undo_stack:      Vec<UndoRecord>,
 	/// Redo stack.
 	redo_stack:      Vec<UndoRecord>,
-	/// Bumps whenever listings, statuses, or search results change.
+	/// Bumps whenever listings or search results change.
 	pub rev:         u64,
 }
 
@@ -129,7 +126,6 @@ impl ExplorerBackend {
 			opened: false,
 			error: None,
 			repo: None,
-			git: None,
 			live: true,
 			tree: Tree::new(),
 			search: SearchState::default(),
@@ -206,12 +202,11 @@ impl ExplorerBackend {
 		}
 	}
 
-	/// Forces a fresh listing of the active folder (and git status refresh).
+	/// Forces a fresh listing of the active folder.
 	pub fn refresh(&mut self) {
 		if let Some(eng) = &self.engine {
 			let rel = rel_of(&self.root, &self.current).unwrap_or_default();
 			eng.send(Request::List { dir: rel, prio: Prio::Visible });
-			eng.send(Request::Refresh);
 		}
 	}
 
@@ -370,10 +365,6 @@ impl ExplorerBackend {
 					if let Some(ix) = self.tree.resolve(&dir) {
 						self.tree.fail(ix, error);
 					}
-				},
-				Event::Status { delta, summary, .. } => {
-					self.tree.apply_status(&delta);
-					self.git = Some(summary);
 				},
 				Event::Matches { generation, items, total, indexed, done, .. } => {
 					if generation == self.search.generation {

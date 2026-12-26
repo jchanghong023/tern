@@ -57,6 +57,22 @@ pub const CONFIG_DIR_ENV: &str = "TERN_CONFIG_DIR";
 /// Whether to use the CentOS 7 X11 build's lightweight defaults.
 const CENTOS7_CORE: bool = option_env!("TERN_CENTOS7_X11_CORE").is_some();
 
+/// Whether the package is using its responsive rendering policy.
+fn centos7_responsive_defaults() -> bool {
+	#[cfg(target_os = "linux")]
+	{
+		use stencil_platform::Centos7Mode;
+		matches!(
+			Centos7Mode::configure(|| std::env::var_os("TERN_CENTOS7_MODE")),
+			Centos7Mode::Adaptive | Centos7Mode::Fast
+		)
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		false
+	}
+}
+
 /// [`Settings::terminal_ime`]'s default: on, except on Android.
 ///
 /// Android keyboards (Samsung's, Gboard's predictions) hold a word back as
@@ -526,7 +542,7 @@ pub struct Settings {
 	pub smooth_scroll:           bool = !CENTOS7_CORE,
 	/// Scrolling rubber-bands past the ends (terminal grids, file blocks,
 	/// editors, lists); off, it stops dead there.
-	pub overscroll:              bool = true,
+	pub overscroll:              bool = !centos7_responsive_defaults(),
 	/// Three fingers swiping on the trackpad open the tab peek and Mission
 	/// Control, switch tabs and dismiss banners; off, Tern ignores them.
 	pub three_finger_swipes:     bool = true,
@@ -795,7 +811,11 @@ pub struct Settings {
 	/// stay where they were dragged.
 	pub balance_splits:          bool,
 	/// Glass, clear or solid surfaces.
-	pub material:                Material,
+	pub material:                Material = if centos7_responsive_defaults() {
+		Material::Solid
+	} else {
+		Material::Clear
+	},
 	/// How much of the terminal's background covers the desktop through
 	/// glass, 0–100 %: the dark panel's alpha, the light panel's halfway
 	/// to opaque, the page's in step
@@ -1098,7 +1118,9 @@ pub struct Settings {
 	/// Most frames a second a window draws, rounded down to a whole share of
 	/// its display's refresh (60 draws 55 on a 165 Hz display); `Display`
 	/// draws on every refresh.
-	pub frame_rate:              FrameRate = if CENTOS7_CORE {
+	pub frame_rate:              FrameRate = if centos7_responsive_defaults() {
+		FrameRate::Fps60
+	} else if CENTOS7_CORE {
 		FrameRate::Fps30
 	} else {
 		FrameRate::Display
@@ -1120,10 +1142,6 @@ pub struct Settings {
 	/// auto-save.
 	#[section]
 	pub files:                   FileSettings,
-	/// Language servers (LSP): inlay hints, hover,
-	/// completion, diagnostics, and custom server commands.
-	#[section]
-	pub lsp:                     lsp::LspSettings,
 	/// The Files pane (the file tree): shown, width, what it lists.
 	#[section]
 	pub file_tree:               FileTreeSettings,
@@ -1839,7 +1857,6 @@ impl Settings {
 		settings.carly.clamp();
 		settings.hibernate.clamp();
 		settings.agents.clamp();
-		settings.lsp.clamp();
 		settings.push_gateway = settings
 			.push_gateway
 			.take()
@@ -2190,7 +2207,6 @@ pub mod disasm;
 pub mod files;
 mod keybinds;
 mod layout;
-pub mod lsp;
 pub mod notebook;
 pub mod prompt;
 pub(crate) mod schema;

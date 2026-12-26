@@ -57,7 +57,6 @@ impl Reaction for Documents {
 		phone::follow_saving(app);
 		link_hosts(app);
 		opening::inspect_routes(app);
-		lsp::sync_config(app);
 		bind_blocks(app);
 		grammars::maybe_auto_download(app);
 		follow_kinds(app);
@@ -109,12 +108,6 @@ impl Reaction for FilePane {
 		let link_base = (!block.is_note() && crate::session::hosts::on_this_machine(block.file.host))
 			.then(|| block.file.dir());
 		ui.provide(root, editor_host::FileLinkBase(link_base));
-		let lsp_click = session.settings.lsp.enabled
-			&& super::lsp::doc_language(doc)
-				.zip(files.client.lsp_config())
-				.and_then(|(lang, config)| stencil_lsp::registry::preferred_server(lang, config))
-				.is_some_and(|pref| !matches!(pref, stencil_lsp::registry::ServerPreference::Disabled));
-		ui.provide(handle.root(), super::code_host::LspClickEnabled(lsp_click));
 
 		let settings = &session.settings;
 		let ext = block.file.path.extension().and_then(|e| e.to_str());
@@ -177,16 +170,8 @@ impl Reaction for FilePane {
 		};
 		let mut status = status(doc, block, trail, now);
 		status.auto_save = matches!(settings.files.auto_save, AutoSave::AfterDelay(_));
-		let caps = files.lsp.capabilities(doc.id);
-		let lang_pointer = stencil_code::LanguagePointer {
-			definition:      settings.lsp.enabled && caps.is_some_and(|c| c.definition),
-			type_definition: settings.lsp.enabled && caps.is_some_and(|c| c.type_definition),
-			// A plugin's `editor_hover` handlers hear the pointer too.
-			hover:           plugins.editor_hover()
-				|| (settings.lsp.enabled
-					&& settings.lsp.hover
-					&& caps.is_some_and(|c| c.hover || (settings.lsp.inlay_hints && c.inlay_hint))),
-		};
+		let lang_pointer =
+			stencil_code::LanguagePointer { hover: plugins.editor_hover(), ..Default::default() };
 
 		let text_borrow = doc.text.as_ref().map(|t| t.borrow());
 		let mut want_hex = false;

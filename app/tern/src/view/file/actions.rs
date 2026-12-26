@@ -172,13 +172,6 @@ fn on_off(on: bool) -> std::borrow::Cow<'static, str> {
 /// Runs a file-block command on the focused file block.
 pub fn command(app: &mut Tern, command: crate::view::commands::Command) {
 	use crate::view::{commands::Command, draft};
-	match command {
-		Command::ToggleLsp | Command::RestartLsp => {
-			lsp::run_command(app, command);
-			return;
-		},
-		_ => {},
-	}
 	if draft::value_focused(app) {
 		match command {
 			Command::Save => {

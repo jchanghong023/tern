@@ -408,8 +408,7 @@ fn hover(app: &mut Tern, row: Option<usize>) {
 	}
 }
 
-/// Sets row `i`'s tooltip on its element `node`: the entry's relative path
-/// and git state.
+/// Sets row `i`'s tooltip on its element `node`: the entry's relative path.
 pub(super) fn set_title(app: &mut Tern, node: NodeId, i: usize) {
 	let title = app.session.files.root().and_then(|r| {
 		let (tree, flat, _) = r.shown();
@@ -417,16 +416,6 @@ pub(super) fn set_title(app: &mut Tern, node: NodeId, i: usize) {
 			let mut t = String::from_utf8_lossy_owned(tree.rel(row.tail));
 			if tree.flags(row.node).has(Flags::IGNORED) {
 				t.push_str(" · ignored");
-			}
-			let st = if tree.kind(row.tail).is_dir() {
-				tree.aggregate(row.tail)
-			} else {
-				tree.status(row.tail)
-			};
-			let word = st.localized_word();
-			if !word.is_empty() {
-				t.push_str(" · ");
-				t.push_str(&word);
 			}
 			t
 		})
