@@ -27,7 +27,11 @@ sha256sum -c "${bundle}.tar.gz.sha256" && \
 
 The bundle loads private libraries and uses Mesa Lavapipe for CPU rendering. It uses the host's glibc and X11 display; it does not install system libraries. This is an unofficial build and does not auto-update.
 
-The bundled Mesa driver uses core X11 image uploads (`PutImage`) when the server lacks Present, as on the older Exceed server. It skips Present requests that would otherwise close the X11 connection before the first frame. This change is confined to the bundle's software driver; the existing path on servers with Present is unchanged.
+The bundled Mesa driver handles software Vulkan X11 swapchains with core X11 uploads when the server lacks Present, as on the older Exceed server. It skips Present requests that would otherwise close the X11 connection before the first frame. Servers with Present and other paths are unchanged.
+
+For this no-Present path, each swapchain keeps one packed client copy of the last presented frame and one server pixmap. Sparse changes upload only the changed pixels to the pixmap with `PutImage`; an unchanged frame uploads no pixels. The first frame on a new or rebuilt (resized) swapchain, and broad or highly fragmented changes, upload the full frame to the pixmap instead. Every cached present then copies the full pixmap to the window with `CopyArea`, so a later present after occlusion or exposure repaints even if the pixels did not change; there is no repaint until the application presents again. If the client cache cannot be allocated, the server pixmap cannot be created, or the format is unsupported, it falls back to the previous full-frame direct `PutImage` to the window.
+
+This costs roughly `width x height x 4` bytes for the client cache plus a similar server pixmap per swapchain (server overhead varies), released when the swapchain is destroyed. No performance measurement is claimed for this path.
 
 The separate input fallback in this package uses traditional X11 input when the server lacks XI2.2. Behavior on XI2.2 and newer servers is unchanged. Touch, fine scrolling and other XI features are limited, and Chinese input depends on XIM. The old WSL run below predates the Mesa fix and does not validate these fallbacks on the company Exceed server. Native Linux 3.10 has not been tested.
 
