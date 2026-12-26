@@ -1,6 +1,24 @@
 --- a/src/vulkan/wsi/wsi_common_x11.c
 +++ b/src/vulkan/wsi/wsi_common_x11.c
-@@ -296,9 +296,11 @@
+@@ -27,6 +27,7 @@
+ #define XK_LATIN1
+ #include <X11/keysymdef.h>
+ #include <xcb/xcb.h>
++#include <xcb/xcbext.h>
+ #ifdef XCB_KEYSYMS_AVAILABLE
+ #include <xcb/xcb_keysyms.h>
+ #endif
+@@ -77,6 +78,9 @@
+ #endif
+ 
+ #define MAX_DAMAGE_RECTS 64
++#define X11_SW_LOCAL_EXTRA_REQUESTS 128
++#define X11_SW_PACK_BYTES (64 * 1024)
++#define X11_SW_GEOMETRY_POLL_US 1000
+ 
+ struct wsi_x11_connection {
+    bool has_dri3;
+@@ -296,9 +300,11 @@
        return NULL;
     }
  
@@ -13,7 +31,7 @@
        xcb_dri3_query_version_cookie_t ver_cookie;
        xcb_dri3_query_version_reply_t *ver_reply;
  
-@@ -312,7 +314,6 @@
+@@ -312,7 +318,6 @@
     }
  #endif
  
@@ -21,7 +39,7 @@
  #ifdef HAVE_X11_DRM
     if (wsi_conn->has_present) {
        xcb_present_query_version_cookie_t ver_cookie;
-@@ -329,7 +330,7 @@
+@@ -329,7 +334,7 @@
  #endif
  
     wsi_conn->has_xfixes = xfixes_reply->present != 0;
@@ -30,7 +48,7 @@
        xcb_xfixes_query_version_cookie_t ver_cookie;
        xcb_xfixes_query_version_reply_t *ver_reply;
  
-@@ -1095,6 +1096,7 @@
+@@ -1095,6 +1100,7 @@
     bool                                         has_dri3_modifiers;
     bool                                         has_mit_shm;
     bool                                         has_async_may_tear;
@@ -38,7 +56,7 @@
  
     xcb_connection_t *                           conn;
     xcb_window_t                                 window;
-@@ -1102,6 +1104,12 @@
+@@ -1102,6 +1108,17 @@
     uint32_t                                     depth;
     VkExtent2D                                   extent;
  
@@ -48,13 +66,44 @@
 +   xcb_pixmap_t                                 sw_pixmap;
 +   uint8_t *                                    sw_previous;
 +
++   /* No-Present queue manager: one geometry request and at most one frame
++    * submitted after that request, not yet covered by it. */
++   xcb_get_geometry_cookie_t                    sw_geometry;
++   bool                                         sw_unchecked_frame;
++
     blake3_hash                                  dri3_modifier_hash;
  
     xcb_present_event_t                          event_id;
-@@ -1470,6 +1478,173 @@
+@@ -1470,6 +1487,370 @@
     return x11_swapchain_result(chain, VK_SUCCESS);
  }
  #endif
++
++static int
++x11_sw_copy_damage(const struct x11_swapchain *chain, const VkPresentRegionKHR *damage,
++                   xcb_rectangle_t rects[MAX_DAMAGE_RECTS])
++{
++   if (!damage || !damage->pRectangles || damage->rectangleCount > MAX_DAMAGE_RECTS)
++      return 0;
++
++   int count = 0;
++   for (uint32_t i = 0; i < damage->rectangleCount; i++) {
++      const VkRectLayerKHR *rect = &damage->pRectangles[i];
++      if (rect->layer != 0)
++         return 0;
++
++      int64_t left = MAX2(rect->offset.x, 0);
++      int64_t top = MAX2(rect->offset.y, 0);
++      int64_t right = MIN2((int64_t)rect->offset.x + rect->extent.width,
++                           (int64_t)chain->extent.width);
++      int64_t bottom = MIN2((int64_t)rect->offset.y + rect->extent.height,
++                            (int64_t)chain->extent.height);
++      if (left < right && top < bottom)
++         rects[count++] = (xcb_rectangle_t) { left, top, right - left, bottom - top };
++   }
++   return count;
++}
++
 +static bool
 +x11_sw_can_pack(const struct x11_swapchain *chain)
 +{
@@ -93,53 +142,54 @@
 +                                     chain->extent.width, chain->extent.height);
 +}
 +
-+/* Exact runs of changed pixels, merging equal spans on consecutive rows.
-+ * Use a full upload for dense or fragmented changes. */
-+static int
-+x11_sw_damage(const struct x11_swapchain *chain, const uint8_t *pixels,
-+              size_t pitch, xcb_rectangle_t rects[MAX_DAMAGE_RECTS])
++/* A broad change is likely to exceed the diff budget. Sample before doing a
++ * pixel-by-pixel scan; false positives only select the full upload earlier. */
++static bool
++x11_sw_likely_dense(const struct x11_swapchain *chain, const uint8_t *pixels,
++                    size_t pitch)
 +{
 +   int width = chain->extent.width, height = chain->extent.height;
-+   size_t row_bytes = (size_t)width * 4;
-+   size_t remaining = (size_t)width * height / 2;
-+   int count = 0;
++   if (width < 128 || height < 64)
++      return false;
 +
-+   for (int y = 0; y < height; y++) {
-+      const uint8_t *row = pixels + y * pitch;
-+      const uint8_t *prev = chain->sw_previous + y * row_bytes;
-+      if (memcmp(row, prev, row_bytes) == 0)
-+         continue;
-+
-+      for (int x = 0; x < width;) {
-+         if (memcmp(row + x * 4, prev + x * 4, 4) == 0) {
-+            x++;
-+            continue;
-+         }
-+
-+         int start = x++;
-+         while (x < width && memcmp(row + x * 4, prev + x * 4, 4) != 0)
-+            x++;
-+         int span = x - start;
-+         if ((size_t)span > remaining)
-+            return -1;
-+         remaining -= span;
-+
-+         int i = 0;
-+         for (; i < count; i++) {
-+            if (rects[i].x == start && rects[i].width == span &&
-+                rects[i].y + rects[i].height == y) {
-+               rects[i].height++;
-+               break;
-+            }
-+         }
-+         if (i == count) {
-+            if (count == MAX_DAMAGE_RECTS)
-+               return -1;
-+            rects[count++] = (xcb_rectangle_t) { start, y, span, 1 };
-+         }
++   size_t prev_pitch = (size_t)width * 4;
++   unsigned same = 0;
++   for (int row = 1; row < 16; row += 2) {
++      int y = row * height / 16;
++      const uint8_t *src = pixels + y * pitch;
++      const uint8_t *prev = chain->sw_previous + y * prev_pitch;
++      for (int col = 1; col < 16; col += 2) {
++         int x = col * width / 16;
++         if (memcmp(src + x * 4, prev + x * 4, 4) == 0 && ++same > 16)
++            return false;
 +      }
 +   }
-+   return count;
++   return true;
++}
++
++static unsigned
++x11_sw_put_chunk(unsigned width, size_t pitch, size_t max_bytes, size_t *rows)
++{
++   size_t limit = max_bytes;
++   width = MIN2(width, limit / 4);
++   if (width * 4 != pitch) {
++      limit = MIN2(limit, X11_SW_PACK_BYTES);
++      width = MIN2(width, limit / 4);
++   }
++   *rows = limit / (width * 4);
++   return width;
++}
++
++static unsigned
++x11_sw_local_requests(size_t pitch, size_t max_bytes, xcb_rectangle_t rect)
++{
++   unsigned requests = 1; /* CopyArea */
++   for (unsigned dx = 0; dx < rect.width;) {
++      size_t rows;
++      dx += x11_sw_put_chunk(rect.width - dx, pitch, max_bytes, &rows);
++      requests += 1 + (rect.height - 1) / rows;
++   }
++   return requests;
 +}
 +
 +static void
@@ -147,26 +197,20 @@
 +                const uint8_t *pixels, size_t pitch, size_t max_bytes,
 +                xcb_rectangle_t rect)
 +{
-+   uint8_t packed[64 * 1024];
++   uint8_t packed[X11_SW_PACK_BYTES];
 +   size_t frame_pitch = (size_t)chain->extent.width * 4;
 +
 +   for (unsigned dx = 0; dx < rect.width;) {
-+      unsigned width = MIN2(rect.width - dx, max_bytes / 4);
-+      bool contiguous = width * 4 == pitch;
-+      size_t limit = max_bytes;
-+      if (!contiguous) {
-+         limit = MIN2(limit, sizeof(packed));
-+         width = MIN2(width, limit / 4);
-+      }
-+
++      size_t chunk_rows;
++      unsigned width = x11_sw_put_chunk(rect.width - dx, pitch, max_bytes, &chunk_rows);
 +      size_t row_bytes = width * 4;
 +      unsigned x = rect.x + dx;
 +      for (unsigned dy = 0; dy < rect.height;) {
-+         unsigned rows = MIN2(rect.height - dy, limit / row_bytes);
++         unsigned rows = MIN2(rect.height - dy, chunk_rows);
 +         unsigned y = rect.y + dy;
 +         const uint8_t *src = pixels + y * pitch + x * 4;
 +         const uint8_t *data = src;
-+         if (!contiguous && rows > 1) {
++         if (row_bytes != pitch && rows > 1) {
 +            for (unsigned i = 0; i < rows; i++)
 +               memcpy(packed + i * row_bytes, src + i * pitch, row_bytes);
 +            data = packed;
@@ -194,38 +238,226 @@
 +}
 +
 +static void
++x11_sw_copy_rect(struct x11_swapchain *chain, xcb_rectangle_t rect)
++{
++   xcb_void_cookie_t cookie =
++      xcb_copy_area(chain->conn, chain->sw_pixmap, chain->window, chain->gc,
++                    rect.x, rect.y, rect.x, rect.y, rect.width, rect.height);
++   xcb_discard_reply(chain->conn, cookie.sequence);
++}
++
++/* Exact runs of changed pixels, merging equal spans on consecutive rows.
++ * For hints, also track tight bounds; after the run limit only scan row edges.
++ * Without a hint, let the caller use its usual full-frame upload fallback. */
++static int
++x11_sw_damage(const struct x11_swapchain *chain, const uint8_t *pixels, size_t pitch,
++              xcb_rectangle_t scan, xcb_rectangle_t rects[MAX_DAMAGE_RECTS],
++              xcb_rectangle_t *bounds)
++{
++   size_t prev_pitch = (size_t)chain->extent.width * 4;
++   size_t remaining = (size_t)scan.width * scan.height / 2;
++   int right = scan.x + scan.width, bottom = scan.y + scan.height;
++   int min_x = right, max_x = scan.x, min_y = bottom, max_y = scan.y;
++   int count = 0;
++
++   if (!bounds && x11_sw_likely_dense(chain, pixels, pitch))
++      return -1;
++
++   for (int y = scan.y; y < bottom; y++) {
++      const uint8_t *row = pixels + y * pitch;
++      const uint8_t *prev = chain->sw_previous + y * prev_pitch;
++      if (memcmp(row + scan.x * 4, prev + scan.x * 4, scan.width * 4) == 0)
++         continue;
++
++      int left = scan.x, end = right;
++      if (bounds) {
++         while (left + 16 <= end && memcmp(row + left * 4, prev + left * 4, 64) == 0)
++            left += 16;
++         while (memcmp(row + left * 4, prev + left * 4, 4) == 0)
++            left++;
++         while (end - 16 > left &&
++                memcmp(row + (end - 16) * 4, prev + (end - 16) * 4, 64) == 0)
++            end -= 16;
++         while (memcmp(row + (end - 1) * 4, prev + (end - 1) * 4, 4) == 0)
++            end--;
++
++         min_x = MIN2(min_x, left);
++         max_x = MAX2(max_x, end);
++         min_y = MIN2(min_y, y);
++         max_y = y + 1;
++         if (count < 0)
++            continue;
++      }
++
++      for (int x = left; x < end;) {
++         if (x + 16 <= end && memcmp(row + x * 4, prev + x * 4, 64) == 0) {
++            x += 16;
++            continue;
++         }
++         if (memcmp(row + x * 4, prev + x * 4, 4) == 0) {
++            x++;
++            continue;
++         }
++
++         int start = x++;
++         while (x < end && memcmp(row + x * 4, prev + x * 4, 4) != 0)
++            x++;
++         int span = x - start;
++         if (!bounds) {
++            if ((size_t)span > remaining)
++               return -1;
++            remaining -= span;
++         }
++
++         int i = 0;
++         for (; i < count; i++) {
++            if (rects[i].x == start && rects[i].width == span &&
++                rects[i].y + rects[i].height == y) {
++               rects[i].height++;
++               break;
++            }
++         }
++         if (i == count) {
++            if (count == MAX_DAMAGE_RECTS) {
++               if (!bounds)
++                  return -1;
++               count = -1;
++               break;
++            }
++            rects[count++] = (xcb_rectangle_t) { start, y, span, 1 };
++         }
++      }
++   }
++
++   if (bounds && count != 0)
++      *bounds = (xcb_rectangle_t) { min_x, min_y, max_x - min_x, max_y - min_y };
++   return count;
++}
++
++static void
++x11_sw_put_local(struct x11_swapchain *chain, const struct x11_image *image,
++                 const uint8_t *pixels, size_t pitch, size_t max_bytes)
++{
++   /* Budget fragmentation, not strips needed to fit a bounding box under the
++    * maximum request length. Count both upload strips and CopyArea requests. */
++   unsigned extra_requests = X11_SW_LOCAL_EXTRA_REQUESTS;
++   for (int i = 0; i < image->rectangle_count; i++) {
++      xcb_rectangle_t rects[MAX_DAMAGE_RECTS], bounds;
++      int count = x11_sw_damage(chain, pixels, pitch, image->rects[i], rects, &bounds);
++      if (count == 0)
++         continue;
++
++      if (count > 1) {
++         unsigned box_requests = x11_sw_local_requests(pitch, max_bytes, bounds);
++         unsigned requests = 0;
++         for (int j = 0; j < count; j++)
++            requests += x11_sw_local_requests(pitch, max_bytes, rects[j]);
++         if (requests > box_requests + extra_requests)
++            count = -1;
++         else if (requests > box_requests)
++            extra_requests -= requests - box_requests;
++      }
++
++      if (count < 0) {
++         rects[0] = bounds;
++         count = 1;
++      }
++      for (int j = 0; j < count; j++) {
++         x11_sw_put_rect(chain, chain->sw_pixmap, pixels, pitch, max_bytes, rects[j]);
++         x11_sw_copy_rect(chain, rects[j]);
++      }
++   }
++}
++
++static void
 +x11_sw_put_frame(struct x11_swapchain *chain, const struct x11_image *image,
 +                 size_t max_bytes)
 +{
-+   xcb_drawable_t dst = chain->sw_pixmap ? chain->sw_pixmap : chain->window;
 +   const uint8_t *pixels = image->base.cpu_map;
 +   size_t pitch = image->base.row_pitches[0];
++   const xcb_rectangle_t full = { 0, 0, chain->extent.width, chain->extent.height };
++
++   if (chain->sw_has_frame && image->rectangle_count > 0) {
++      x11_sw_put_local(chain, image, pixels, pitch, max_bytes);
++      return;
++   }
++
 +   xcb_rectangle_t rects[MAX_DAMAGE_RECTS];
 +   int count = chain->sw_has_frame
-+      ? x11_sw_damage(chain, pixels, pitch, rects) : -1;
++      ? x11_sw_damage(chain, pixels, pitch, full, rects, NULL) : -1;
 +   if (count < 0) {
-+      rects[0] = (xcb_rectangle_t) { 0, 0, chain->extent.width, chain->extent.height };
-+      count = 1;
++      xcb_drawable_t dst = chain->sw_pixmap ? chain->sw_pixmap : chain->window;
++      x11_sw_put_rect(chain, dst, pixels, pitch, max_bytes, full);
++   } else {
++      for (int i = 0; i < count; i++)
++         x11_sw_put_rect(chain, chain->sw_pixmap, pixels, pitch, max_bytes, rects[i]);
 +   }
 +
-+   for (int i = 0; i < count; i++)
-+      x11_sw_put_rect(chain, dst, pixels, pitch, max_bytes, rects[i]);
++   /* Without a region hint, restore the whole window even if no pixels changed.
++    * The connection orders uploads before copies, and the GC has
++    * GraphicsExposures disabled. */
++   if (chain->sw_pixmap)
++      x11_sw_copy_rect(chain, full);
++}
 +
-+   /* Unchanged pixels may still have been lost from the window on Expose.
-+    * The pixmap survives occlusion, and the connection orders uploads before the copy.
-+    * The existing GC has GraphicsExposures disabled. */
-+   if (chain->sw_pixmap) {
-+      xcb_void_cookie_t cookie =
-+         xcb_copy_area(chain->conn, chain->sw_pixmap, chain->window, chain->gc,
-+                       0, 0, 0, 0, chain->extent.width, chain->extent.height);
-+      xcb_discard_reply(chain->conn, cookie.sequence);
++static VkResult
++x11_sw_flush_geometry(struct x11_swapchain *chain)
++{
++   assert(!chain->sw_geometry.sequence);
++   chain->sw_geometry = xcb_get_geometry(chain->conn, chain->window);
++   return xcb_flush(chain->conn) > 0 ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
++}
++
++static VkResult
++x11_sw_poll_geometry(struct x11_swapchain *chain)
++{
++   if (!chain->sw_geometry.sequence)
++      return xcb_connection_has_error(chain->conn) ?
++             VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
++
++   void *reply = NULL;
++   xcb_generic_error_t *error = NULL;
++   if (!xcb_poll_for_reply(chain->conn, chain->sw_geometry.sequence, &reply, &error))
++      return xcb_connection_has_error(chain->conn) ?
++             VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
++
++   chain->sw_geometry.sequence = 0;
++   xcb_get_geometry_reply_t *geom = reply;
++   VkResult result = VK_SUCCESS;
++   if (error || !geom || xcb_connection_has_error(chain->conn))
++      result = VK_ERROR_SURFACE_LOST_KHR;
++   else if (chain->extent.width != geom->width ||
++            chain->extent.height != geom->height)
++      result = VK_ERROR_OUT_OF_DATE_KHR;
++   free(error);
++   free(geom);
++
++   /* This reply only acknowledges requests preceding it. Query again even
++    * when the queue is idle if we submitted another frame in the meantime. */
++   if (result == VK_SUCCESS && chain->sw_unchecked_frame) {
++      chain->sw_unchecked_frame = false;
++      result = x11_sw_flush_geometry(chain);
 +   }
++
++   return result;
 +}
 +
  /**
   * Send image to X server unaccelerated (software drivers).
   */
-@@ -1487,10 +1662,17 @@
+@@ -1479,18 +1860,26 @@
+    assert(!chain->base.image_info.explicit_sync);
+    struct x11_image *image = &chain->images[image_index];
+ 
+-   /* Begin querying this before submitting the frame for improved async performance.
+-    * In this _sw() mode we're expecting network round-trip delay, not just UNIX socket delay. */
+-   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
++   /* Preserve the synchronous geometry check on the Present-capable path. */
++   xcb_get_geometry_cookie_t geom_cookie = { 0 };
++   if (!chain->sw_no_present)
++      geom_cookie = xcb_get_geometry(chain->conn, chain->window);
+ 
+    xcb_void_cookie_t cookie;
     void *myptr = image->base.cpu_map;
     size_t hdr_len = sizeof(xcb_put_image_request_t);
     int stride_b = image->base.row_pitches[0];
@@ -245,7 +477,7 @@
        for (int i = 0; i < image->rectangle_count; i++) {
           xcb_rectangle_t rect = chain->images[image_index].rects[i];
           const uint8_t *data = (const uint8_t*)myptr + (rect.y * stride_b) + (rect.x * 4);
-@@ -1507,7 +1689,7 @@
+@@ -1507,7 +1896,7 @@
              data += stride_b;
           }
        }
@@ -254,34 +486,50 @@
        cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
                               chain->window,
                               chain->gc,
-@@ -1537,26 +1719,28 @@
+@@ -1537,26 +1926,37 @@
        }
     }
  
 -   xcb_flush(chain->conn);
-+   int flushed = xcb_flush(chain->conn);
- 
-    /* We don't have queued present here.
-     * Immediately let application acquire again, but query geometry first so
-     * we can report OUT_OF_DATE on resize. */
+-
+-   /* We don't have queued present here.
+-    * Immediately let application acquire again, but query geometry first so
+-    * we can report OUT_OF_DATE on resize. */
 -   xcb_generic_error_t *err;
-+   xcb_generic_error_t *err = NULL;
- 
-    xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(chain->conn, geom_cookie, &err);
+-
+-   xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(chain->conn, geom_cookie, &err);
     VkResult result = VK_SUCCESS;
 -   if (geom) {
 -      if (chain->extent.width != geom->width ||
 -          chain->extent.height != geom->height)
 -         result = VK_ERROR_OUT_OF_DATE_KHR;
--   } else {
-+   if (!geom || flushed <= 0)
-       result = VK_ERROR_SURFACE_LOST_KHR;
--   }
-+   else if (chain->extent.width != geom->width ||
-+            chain->extent.height != geom->height)
-+      result = VK_ERROR_OUT_OF_DATE_KHR;
-    free(err);
-    free(geom);
++   if (chain->sw_no_present) {
++      /* The server processes GetGeometry after the frame's uploads and copy.
++       * Recycle the client image once XCB has copied its data, but limit how
++       * far we can get ahead of the server at the top of the present queue. */
++      if (chain->sw_geometry.sequence) {
++         assert(!chain->sw_unchecked_frame);
++         chain->sw_unchecked_frame = true;
++         if (xcb_flush(chain->conn) <= 0)
++            result = VK_ERROR_SURFACE_LOST_KHR;
++      } else {
++         result = x11_sw_flush_geometry(chain);
++      }
+    } else {
+-      result = VK_ERROR_SURFACE_LOST_KHR;
++      int flushed = xcb_flush(chain->conn);
++      xcb_generic_error_t *err = NULL;
++      xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(chain->conn, geom_cookie, &err);
++      if (!geom || flushed <= 0)
++         result = VK_ERROR_SURFACE_LOST_KHR;
++      else if (chain->extent.width != geom->width ||
++               chain->extent.height != geom->height)
++         result = VK_ERROR_OUT_OF_DATE_KHR;
++      free(err);
++      free(geom);
+    }
+-   free(err);
+-   free(geom);
  
 -   wsi_queue_push(&chain->acquire_queue, image_index);
 +   if (result == VK_SUCCESS) {
@@ -292,7 +540,108 @@
     return result;
  }
  
-@@ -2414,7 +2598,14 @@
+@@ -1809,9 +2209,13 @@
+    if (status < 0)
+       return status;
+ 
+-   if (chain->images[image_index].update_region != None &&
+-       damage && damage->pRectangles && damage->rectangleCount > 0 &&
+-       damage->rectangleCount <= MAX_DAMAGE_RECTS) {
++   if (chain->sw_no_present) {
++      struct x11_image *image = &chain->images[image_index];
++      image->rectangle_count = chain->sw_pixmap
++         ? x11_sw_copy_damage(chain, damage, image->rects) : 0;
++   } else if (chain->images[image_index].update_region != None &&
++              damage && damage->pRectangles && damage->rectangleCount > 0 &&
++              damage->rectangleCount <= MAX_DAMAGE_RECTS) {
+       xcb_rectangle_t *rects = chain->images[image_index].rects;
+ 
+       update_area = chain->images[image_index].update_region;
+@@ -1932,6 +2336,24 @@
+    return 0;
+ }
+ 
++/* Do not send a newly created swapchain's first frame to a stale window. */
++static VkResult
++x11_sw_check_first_present(struct x11_swapchain *chain)
++{
++   VkResult result = x11_sw_flush_geometry(chain);
++   while (result == VK_SUCCESS && chain->sw_geometry.sequence) {
++      result = x11_swapchain_read_status_atomic(chain);
++      if (result < 0)
++         break;
++
++      result = x11_sw_poll_geometry(chain);
++      if (result == VK_SUCCESS && chain->sw_geometry.sequence)
++         os_time_sleep(X11_SW_GEOMETRY_POLL_US);
++   }
++
++   return result;
++}
++
+ /**
+  * Presentation thread.
+  *
+@@ -1956,13 +2378,31 @@
+    u_thread_setname("WSI swapchain queue");
+ 
+    uint64_t target_msc = 0;
++   bool sw_first_present = true;
+ 
+    while (x11_swapchain_read_status_atomic(chain) >= 0) {
++      if (chain->sw_unchecked_frame) {
++         result = x11_sw_poll_geometry(chain);
++         if (result < 0)
++            break;
++         if (chain->sw_unchecked_frame) {
++            os_time_sleep(X11_SW_GEOMETRY_POLL_US);
++            continue;
++         }
++      }
++
+       uint32_t image_index = 0;
+       {
+          MESA_TRACE_SCOPE("pull present queue");
+-         result = wsi_queue_pull(&chain->present_queue, &image_index, INT64_MAX);
+-         assert(result != VK_TIMEOUT);
++         uint64_t timeout = chain->sw_geometry.sequence ?
++                            X11_SW_GEOMETRY_POLL_US * 1000 : INT64_MAX;
++         result = wsi_queue_pull(&chain->present_queue, &image_index, timeout);
++      }
++      if (result == VK_TIMEOUT) {
++         result = x11_sw_poll_geometry(chain);
++         if (result < 0)
++            break;
++         continue;
+       }
+ 
+       /* The status can change underneath us if the swapchain is destroyed
+@@ -1988,6 +2428,14 @@
+          }
+       }
+ 
++      if (chain->sw_no_present) {
++         result = sw_first_present ? x11_sw_check_first_present(chain) :
++                                     x11_sw_poll_geometry(chain);
++         if (result < 0)
++            break;
++         sw_first_present = false;
++      }
++
+       mtx_lock(&chain->thread_state_lock);
+ 
+       /* In IMMEDIATE and MAILBOX modes, there is a risk that we have exhausted the presentation queue,
+@@ -2028,6 +2476,9 @@
+       mtx_unlock(&chain->thread_state_lock);
+    }
+ 
++   if (chain->sw_geometry.sequence)
++      xcb_discard_reply(chain->conn, chain->sw_geometry.sequence);
++
+    mtx_lock(&chain->thread_state_lock);
+    x11_swapchain_result(chain, result);
+    if (!chain->base.image_info.explicit_sync)
+@@ -2414,7 +2865,14 @@
     /* Push a UINT32_MAX to wake up the manager */
     wsi_queue_push(&chain->present_queue, UINT32_MAX);
     thrd_join(chain->queue_manager, NULL);
@@ -308,7 +657,7 @@
  
     if (!chain->base.image_info.explicit_sync)
        wsi_queue_destroy(&chain->acquire_queue);
-@@ -2423,12 +2614,14 @@
+@@ -2423,12 +2881,14 @@
     for (uint32_t i = 0; i < chain->base.image_count; i++)
        x11_image_finish(chain, pAllocator, &chain->images[i]);
  #ifdef HAVE_X11_DRM
@@ -329,7 +678,7 @@
  #endif
     mtx_destroy(&chain->present_progress_mutex);
     u_cnd_monotonic_destroy(&chain->present_progress_cond);
-@@ -2547,7 +2740,11 @@
+@@ -2547,7 +3007,11 @@
     struct wsi_x11_connection *wsi_conn =
        wsi_x11_get_connection(wsi_device, conn);
     if (!wsi_conn)
@@ -342,7 +691,7 @@
  
     /* Get number of images in our swapchain. This count depends on:
      * - requested minimal image count
-@@ -2618,13 +2815,15 @@
+@@ -2618,13 +3082,15 @@
  
     uint32_t present_caps = 0;
  #ifdef HAVE_X11_DRM
@@ -365,7 +714,7 @@
     }
  #endif
  
-@@ -2700,6 +2899,7 @@
+@@ -2700,6 +3166,7 @@
     chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
     chain->has_mit_shm = wsi_conn->has_mit_shm;
     chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
@@ -373,7 +722,7 @@
  
     /* When images in the swapchain don't fit the window, X can still present them, but it won't
      * happen by flip, only by copy. So this is a suboptimal copy, because if the client would change
-@@ -2729,26 +2929,28 @@
+@@ -2729,26 +3196,28 @@
      */
     chain->copy_is_suboptimal = false;
  #ifdef HAVE_X11_DRM
@@ -421,7 +770,7 @@
  #endif
     /* Create the graphics context. */
     chain->gc = xcb_generate_id(chain->conn);
-@@ -2799,17 +3001,35 @@
+@@ -2799,17 +3268,35 @@
     if (ret != thrd_success)
        goto fail_init_fifo_queue;
  
@@ -461,7 +810,7 @@
     *swapchain_out = &chain->base;
  
     return VK_SUCCESS;
-@@ -2827,10 +3047,13 @@
+@@ -2827,10 +3314,13 @@
  fail_init_images:
     for (uint32_t j = 0; j < image; j++)
        x11_image_finish(chain, pAllocator, &chain->images[j]);

@@ -29,7 +29,7 @@ use crate::{
 /// Edge of a damage tile, device px.
 pub const TILE: u32 = 128;
 /// More damage rects than this are merged into their bounding boxes.
-const MAX_RECTS: usize = 24;
+pub(crate) const MAX_RECTS: usize = 24;
 /// Share of a frame's texels, as `(numerator, denominator)`, from which its
 /// damage counts as the whole frame ([`whole_if_most`]).
 const MOST: (u64, u64) = (3, 4);

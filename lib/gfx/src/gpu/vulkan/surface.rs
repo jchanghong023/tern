@@ -25,6 +25,7 @@ use std::sync::{
 
 use ash::vk;
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
 use super::{Vulkan, conv, device::Core, instance::LOADER_RECORDS, resources::Texture};
 use crate::gpu::{Acquired, Error, Pacing, SurfaceCaps, SurfaceConfig, SurfaceTarget, backend};
@@ -51,12 +52,13 @@ const TIMEOUTS_BEFORE_REPLACING: u8 = 3;
 
 /// A `VkSurfaceKHR`, destroyed after every swapchain of it.
 pub struct SurfaceHandle {
-	core:    Arc<Core>,
-	raw:     vk::SurfaceKHR,
+	core:                Arc<Core>,
+	raw:                 vk::SurfaceKHR,
+	incremental_present: bool,
 	/// Retained through `destroy_surface`, including when in-flight images
 	/// keep a retired swapchain alive past the window's close.
 	#[cfg(target_os = "linux")]
-	commits: Option<Arc<stencil_thread::CommitGate>>,
+	commits:             Option<Arc<stencil_thread::CommitGate>>,
 }
 
 impl std::fmt::Debug for SurfaceHandle {
@@ -126,6 +128,8 @@ struct SwapState {
 	outdated:         bool,
 	/// The system took the surface away.
 	lost:             bool,
+	/// This swapchain has a successful present to use as the damage base.
+	presented:        bool,
 	/// The display's transform differs from the swapchain's: suboptimal
 	/// reports are expected.
 	rotated:          bool,
@@ -248,17 +252,40 @@ impl Swapchain {
 	}
 
 	/// Presents image `index` on `queue` (held by the caller).
-	pub fn present(&self, core: &Core, queue: vk::Queue, index: u32) {
+	pub fn present(&self, core: &Core, queue: vk::Queue, index: u32, damage: Option<&[[u32; 4]]>) {
 		let Some(loader) = &core.swapchain else {
 			return;
 		};
 		let waits = [self.present[index as usize]];
 		let swapchains = [self.handle.raw];
 		let indices = [index];
-		let info = vk::PresentInfoKHR::default()
+		let mut info = vk::PresentInfoKHR::default()
 			.wait_semaphores(&waits)
 			.swapchains(&swapchains)
 			.image_indices(&indices);
+		let rects = damage
+			.filter(|_| {
+				let state = self.state.lock();
+				state.presented && !state.outdated && !state.lost && !state.rotated
+			})
+			.map(|damage| {
+				damage
+					.iter()
+					.map(|&[x, y, width, height]| {
+						vk::RectLayerKHR::default()
+							.offset(vk::Offset2D { x: x as i32, y: y as i32 })
+							.extent(vk::Extent2D { width, height })
+							.layer(0)
+					})
+					.collect::<SmallVec<[vk::RectLayerKHR; crate::damage::MAX_RECTS]>>()
+			});
+		let regions;
+		let mut incremental;
+		if let Some(rects) = &rects {
+			regions = [vk::PresentRegionKHR::default().rectangles(rects)];
+			incremental = vk::PresentRegionsKHR::default().regions(&regions);
+			info = info.push_next(&mut incremental);
+		}
 		let present = || {
 			#[cfg(target_os = "linux")]
 			let _presenting = crate::gpu::presenting();
@@ -283,6 +310,9 @@ impl Swapchain {
 		#[cfg(not(target_os = "linux"))]
 		let presented = present();
 		let mut state = self.state.lock();
+		if self.handle.surface.incremental_present {
+			state.presented = presented.is_ok();
+		}
 		match presented {
 			Ok(false) => {},
 			Ok(true) => {
@@ -322,6 +352,8 @@ pub struct Presented {
 	pub acquire:   vk::Semaphore,
 	/// The image.
 	pub texture:   Texture,
+	/// Pixels changed since the preceding successful present.
+	pub damage:    Option<Vec<[u32; 4]>>,
 }
 
 /// One frame of a surface.
@@ -330,6 +362,7 @@ pub struct Drawable {
 	/// The swapchain, image index and acquire semaphore; taken by the
 	/// submission that presents it.
 	image:   Option<(Arc<Swapchain>, u32, vk::Semaphore)>,
+	damage:  Option<Vec<[u32; 4]>>,
 }
 
 impl std::fmt::Debug for Drawable {
@@ -345,7 +378,13 @@ impl Drop for Drawable {
 		// Unpresented, the image goes back to its swapchain for the next
 		// acquire, its semaphore still pending.
 		if let Some((swapchain, index, semaphore)) = self.image.take() {
-			swapchain.state.lock().held.push((index, semaphore));
+			let mut state = swapchain.state.lock();
+			if swapchain.handle.surface.incremental_present {
+				// The renderer can have advanced its baseline even when
+				// recording or queue submission drops this drawable.
+				state.presented = false;
+			}
+			state.held.push((index, semaphore));
 		}
 	}
 }
@@ -370,13 +409,38 @@ impl Drawable {
 	/// that waits on its acquire semaphore.
 	pub fn into_parts(mut self) -> Option<Presented> {
 		let (swapchain, index, acquire) = self.image.take()?;
-		Some(Presented { swapchain, index, acquire, texture: self.texture.clone() })
+		Some(Presented {
+			swapchain,
+			index,
+			acquire,
+			texture: self.texture.clone(),
+			damage: self.damage.take(),
+		})
 	}
 }
 
 impl backend::Drawable<Vulkan> for Drawable {
 	fn texture(&self) -> Texture {
 		self.texture.clone()
+	}
+
+	fn set_damage(&mut self, damage: Option<Vec<[u32; 4]>>) {
+		let Some((swapchain, ..)) = &self.image else {
+			return;
+		};
+		if swapchain.handle.surface.incremental_present
+			&& swapchain.transform == vk::SurfaceTransformFlagsKHR::IDENTITY
+		{
+			let [w, h] = self.texture.0.size;
+			// Renderer regions are already in device pixels. If a region
+			// falls outside this image, omit the hint rather than truncate it.
+			self.damage = damage.filter(|rects| {
+				!rects.is_empty()
+					&& rects.iter().all(|&[x, y, rw, rh]| {
+						rw > 0 && rh > 0 && rw <= w && rh <= h && x <= w - rw && y <= h - rh
+					})
+			});
+		}
 	}
 }
 
@@ -419,6 +483,11 @@ pub unsafe fn surface(core: &Arc<Core>, target: SurfaceTarget) -> Result<Surface
 	};
 	#[cfg(target_os = "linux")]
 	let mut commits = None;
+	#[cfg(target_os = "linux")]
+	let incremental_present =
+		core.incremental_present && matches!(&target, SurfaceTarget::Xcb { .. });
+	#[cfg(not(target_os = "linux"))]
+	let incremental_present = false;
 	let raw = match target {
 		#[cfg(target_os = "linux")]
 		SurfaceTarget::Wayland { display, surface, commits: gate } => {
@@ -468,6 +537,7 @@ pub unsafe fn surface(core: &Arc<Core>, target: SurfaceTarget) -> Result<Surface
 	let handle = Arc::new(SurfaceHandle {
 		core: Arc::clone(core),
 		raw,
+		incremental_present,
 		#[cfg(target_os = "linux")]
 		commits,
 	});
@@ -529,6 +599,11 @@ pub const fn hidden(max: vk::Extent2D) -> bool {
 }
 
 impl Surface {
+	#[cfg(target_os = "linux")]
+	pub fn incremental_present(&self) -> bool {
+		self.handle.incremental_present
+	}
+
 	/// The largest swapchain extent the surface takes now.
 	fn area(&self) -> Option<vk::Extent2D> {
 		let surfaces = self.core.instance.surface.as_ref()?;
@@ -558,6 +633,7 @@ impl Surface {
 		Drawable {
 			texture: swapchain.images[index as usize].clone(),
 			image:   Some((Arc::clone(swapchain), index, semaphore)),
+			damage:  None,
 		}
 	}
 }
@@ -853,6 +929,7 @@ impl Swapchain {
 		let surface = Arc::new(SurfaceHandle {
 			core: Arc::clone(core),
 			raw: vk::SurfaceKHR::null(),
+			incremental_present: false,
 			#[cfg(target_os = "linux")]
 			commits: None,
 		});
@@ -880,7 +957,7 @@ impl Swapchain {
 
 	/// Its image, standing in as `texture`, as acquired with `semaphore`.
 	pub fn drawable(self: &Arc<Self>, texture: Texture, semaphore: vk::Semaphore) -> Drawable {
-		Drawable { texture, image: Some((Arc::clone(self), 0, semaphore)) }
+		Drawable { texture, image: Some((Arc::clone(self), 0, semaphore)), damage: None }
 	}
 
 	/// The semaphores the next acquire may take or a drop destroys.

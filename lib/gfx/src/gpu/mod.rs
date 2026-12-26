@@ -1615,6 +1615,13 @@ pub struct Surface<B: Backend = Native> {
 	config: Option<SurfaceConfig>,
 }
 
+#[cfg(target_os = "linux")]
+impl Surface {
+	pub(crate) fn incremental_present(&self) -> bool {
+		matches!(&self.raw, Either::A(surface) if surface.incremental_present())
+	}
+}
+
 impl<B: Backend> Surface<B> {
 	/// What it offers.
 	#[must_use]

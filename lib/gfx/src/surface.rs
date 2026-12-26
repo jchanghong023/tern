@@ -123,6 +123,12 @@ pub struct Surface {
 }
 
 impl Surface {
+	/// Whether this surface uses incremental Vulkan presents.
+	#[cfg(target_os = "linux")]
+	pub fn incremental_present(&self) -> bool {
+		self.inner.incremental_present()
+	}
+
 	/// Wraps a `CAMetalLayer` (e.g. an `NSView`'s or `UIView`'s backing
 	/// layer).
 	///

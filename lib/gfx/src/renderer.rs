@@ -3865,8 +3865,15 @@ impl Renderer {
 		let Some(placement) = Placement::of(surface) else {
 			return false;
 		};
+		let compose = Compose::Present;
+		#[cfg(target_os = "linux")]
+		let compose = if surface.incremental_present() {
+			Compose::Retained
+		} else {
+			compose
+		};
 		let encoding = self.frame_encoding(gpu, surface);
-		self.draw_frame(gpu, placement, scene, glyphs, scale, clear, Compose::Present, encoding);
+		self.draw_frame(gpu, placement, scene, glyphs, scale, clear, compose, encoding);
 		self.drawn.is_some()
 	}
 
@@ -3896,6 +3903,12 @@ impl Renderer {
 			Compose::Present
 		} else {
 			placement.immediate(gpu, self.samples(), clear)
+		};
+		#[cfg(target_os = "linux")]
+		let compose = if surface.incremental_present() {
+			Compose::Retained
+		} else {
+			compose
 		};
 		let encoding = self.frame_encoding(gpu, surface);
 		self.draw_frame(gpu, placement, scene, glyphs, scale, clear, compose, encoding);

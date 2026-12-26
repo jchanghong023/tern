@@ -268,6 +268,9 @@ pub enum Compose {
 	/// The frame's own canvas, always: a side render's, whose target is the
 	/// result.
 	Canvas,
+	/// The window's retained root canvas, so its damage includes fragments.
+	#[cfg(target_os = "linux")]
+	Retained,
 	/// The pass that copies the frame's canvas into its drawable, when the
 	/// scene allows ([`Schedule::pieces`]): a window frame's.
 	Present,
@@ -281,7 +284,7 @@ impl Compose {
 	/// Whether the window frame's final pass may draw the scene's top-level
 	/// fragments itself ([`Fragments::schedule`]).
 	const fn hoists(self) -> bool {
-		!matches!(self, Self::Canvas)
+		matches!(self, Self::Present | Self::Drawable { .. })
 	}
 }
 

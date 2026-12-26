@@ -1800,6 +1800,15 @@ impl<D: Doc> DocWindow<D> {
 		sample: &mut perf::Sample,
 	) -> Option<ScenePass> {
 		let surface = self.surface.as_mut()?;
+		#[cfg(target_os = "linux")]
+		if surface.incremental_present() {
+			// A held callback can bypass the regular expose check. A prepared
+			// scene must also present in full when its screen contents are lost.
+			self.stale |= host.take_exposed();
+			if self.stale {
+				self.renderer.forget_screen();
+			}
+		}
 		// Failed or interrupted work can leave holes in otherwise clean caches.
 		let failures = self.gpu.failures();
 		let woke = std::mem::take(&mut self.woke);
