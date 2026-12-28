@@ -1,8 +1,12 @@
-#!/bin/sh
-# Mirror the pinned WebKit's real namespace probe in this mount namespace.
-# WebKit also probes itself, but does not report its probe error to the caller.
-if ! /usr/bin/bwrap --ro-bind / / --proc /proc --dev /dev --unshare-all true; then
-    printf 'Tern browser: the nested WebKit sandbox is unavailable; refusing to start ABHost.\n' >&2
-    exit 1
+#!/bin/bash -p
+set -euo pipefail
+unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT CDPATH
+
+helper=$(/usr/bin/readlink -e -- "${BASH_SOURCE[0]}")
+engine=${helper%/*}
+# The plugin scanner is under engine/lib/gstreamer-1.0; WebKit helpers
+# are siblings of the loader. Each ELF keeps its original $ORIGIN.
+if [[ ${helper##*/} == gst-plugin-scanner ]]; then
+    engine=${engine%/lib/gstreamer-1.0}
 fi
-exec /opt/abkit/ABHost "$@"
+exec "$engine/ld-musl-x86_64.so.1" --library-path "${engine%/*}/lib" -- "$helper.elf" "$@"

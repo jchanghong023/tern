@@ -17,7 +17,7 @@ versions (`src/changelog.rs`).
 
 #### Linux
 
-- The CentOS offline bundle includes precompiled ABKit 0.2.11 for browser blocks and splits; websites still need network access. The browser runs without root but requires user namespaces and a working sandbox; ABHost failures do not fall back, and per-page custom proxies are unsupported
+- The CentOS offline bundle includes precompiled ABKit 0.2.11 for browser blocks and splits; websites still need network access. The browser runs with ordinary user permissions, without a process sandbox; visit only trusted content. ABHost failures do not fall back, and per-page custom proxies are unsupported
 - The CentOS offline bundle offers adaptive, fast and safe launch modes for older X11 servers; quit Tern fully before switching modes
 - The CentOS offline bundle can report CPU, memory and X11 details without starting Tern
 - CentOS builds on older X11 servers without XI2.2 work with standard keyboard and mouse input, including arrow keys without XKB

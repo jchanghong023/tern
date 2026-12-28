@@ -14,6 +14,7 @@ sysroot=$(realpath -e -- "$CENTOS7_CACHE/sysroot")
 browser=$stage/browser
 engine=$browser/engine
 runtime=$browser/runtime
+view=$runtime/engine
 [[ $stage != / && $sysroot != / && $stage != "$sysroot" && $stage != "$sysroot/"* && $sysroot != "$stage/"* ]] ||
     fail 'staging and sysroot must be separate trees'
 [[ $stage != *:* ]] || fail 'bundle path cannot contain a colon'
@@ -72,7 +73,7 @@ while IFS= read -r -d '' path; do
         fail "non-browser symlink enters private musl tree: $path"
 done < "$work/links"
 
-for dir in bin lib icd layers browser browser/engine browser/runtime browser/runtime/lib browser/runtime/bin; do
+for dir in bin lib icd layers browser browser/engine browser/runtime browser/runtime/engine browser/runtime/lib; do
     [[ -d $stage/$dir && ! -L $stage/$dir ]] || fail "missing bundle directory: $dir"
 done
 [[ -z $(find "$stage/layers" -mindepth 1 -print -quit) ]] || fail 'Vulkan layer directory is not empty'
@@ -137,9 +138,12 @@ printf 'DSO\t%s\n' "$loader" >> "$work/records"
 musl_files=()
 find "$stage" -type f -print0 > "$work/files"
 while IFS= read -r -d '' path; do
+    # The signed originals are compared byte-for-byte below. Only the
+    # runtime view participates in loading.
+    [[ $path != "$engine/"* ]] || continue
     [[ $(od -An -N4 -tx1 -- "$path") == ' 7f 45 4c 46' ]] || continue
     case $path in
-        "$engine/"*|"$runtime/"*) musl_files+=("$path") ;;
+        "$runtime/"*) musl_files+=("$path") ;;
         "$browser/"*) fail "unexpected ELF in browser root: $path" ;;
         *) add "$path" ;;
     esac
@@ -296,17 +300,18 @@ tar -xzf "$archive" --strip-components=1 --no-same-owner --no-same-permissions -
 diff -qr --no-dereference -- "$work/engine" "$engine" || fail 'staged browser engine differs from the signed release'
 bash "$base/browser-runtime.sh" --verify-stage "$stage"
 
-# Model the private musl namespace separately. The wrapper gives bwrap its
-# private loader and library path; inside the sandbox /lib is private, too.
+# Every browser entry invokes the loader beside the runtime ABHost with an
+# explicit --library-path. The vendor PT_INTERP tag does not name a host input.
 musl_interp=/lib/ld-musl-x86_64.so.1
 musl_lib=$runtime/lib
-musl_loader=$(realpath -e -- "$runtime$musl_interp") || fail 'missing private musl loader'
-[[ -f $musl_loader && -x $musl_loader && ${musl_loader%/*} == "$musl_lib" ]] ||
-    fail 'private musl loader must be executable and resolve inside runtime/lib'
-browser_exec=("$engine/ABHost" "$engine/ABWebProcess" "$engine/ABNetworkProcess"
-              "$engine/lib/gstreamer-1.0/gst-plugin-scanner" "$runtime/bin/bwrap")
-busybox=$runtime/bin/busybox
-declare -A musl_type=() musl_interpreter=() musl_dso_soname=()
+musl_loader=$view/${musl_interp##*/}
+loader_link=$musl_lib/${musl_interp##*/}
+[[ -f $musl_loader && -x $musl_loader && ! -L $musl_loader &&
+   -L $loader_link && $(realpath -e -- "$loader_link") == "$musl_loader" ]] ||
+    fail 'private musl loader must be executable beside runtime ABHost and linked from runtime/lib'
+engine_exec=("$view/ABHost" "$view/ABWebProcess.elf" "$view/ABNetworkProcess.elf"
+             "$view/lib/gstreamer-1.0/gst-plugin-scanner.elf")
+declare -A musl_interpreter=() musl_dso_soname=()
 : > "$work/musl-edges"
 for path in "${musl_files[@]}"; do
     [[ $path != *$'\t'* && $path != *$'\n'* ]] || fail "unsupported ELF filename: $path"
@@ -341,17 +346,17 @@ for path in "${musl_files[@]}"; do
     [[ $kind == DYN || $kind == EXEC ]] || fail "expected executable or shared ELF: $path"
     [[ -z $interp || $interp == "$musl_interp" ]] || fail "unexpected interpreter: $path: $interp"
     if glibc "${path##*/}" || glibc "$soname"; then fail "glibc in private musl tree: $path"; fi
-    musl_type[$path]=$kind
     musl_interpreter[$path]=$interp
     if [[ $kind == DYN && $dynamic == yes && $pie == no ]]; then
         musl_dso_soname[$path]=$soname
     fi
 
-    elf_root=$engine
-    [[ $path != "$runtime/"* ]] || elf_root=$runtime
+    elf_root=$runtime
+    [[ $path != "$view/"* ]] || elf_root=$view
     origin=${path%/*}
-    search=()
-    # Inspect both tags if present, even though RUNPATH wins.
+    search=("$musl_lib")
+    # The explicit library path comes before $ORIGIN paths. Inspect both
+    # tags if present, even though RUNPATH wins.
     for tag in RPATH RUNPATH; do
         if [[ $tag == RPATH ]]; then
             [[ $has_rpath == yes ]] || continue
@@ -363,7 +368,7 @@ for path in "${musl_files[@]}"; do
         [[ -n $paths && $paths != :* && $paths != *: && $paths != *::* ]] ||
             fail "empty search component: $path: $paths"
         IFS=: read -r -a fragments <<< "$paths"
-        search=()
+        search=("$musl_lib")
         for fragment in "${fragments[@]}"; do
             case $fragment in
                 '$ORIGIN'|'${ORIGIN}') rel=. ;;
@@ -378,11 +383,6 @@ for path in "${musl_files[@]}"; do
             search+=("$dir")
         done
     done
-    if [[ $elf_root == "$runtime" ]]; then
-        search=("$musl_lib" "${search[@]}")
-    else
-        search+=("$musl_lib")
-    fi
     for name in "${needed[@]}"; do
         [[ $name =~ ^[A-Za-z0-9_.+-]+\.so(\.[A-Za-z0-9_.+-]+)?$ ]] && ! glibc "$name" ||
             fail "unsafe or glibc dependency: $path: $name"
@@ -406,15 +406,9 @@ for path in "${musl_files[@]}"; do
 done
 [[ ${musl_dso_soname[$musl_loader]+yes} == yes && -z ${musl_interpreter[$musl_loader]} ]] ||
     fail 'invalid private musl loader ELF'
-for path in "${browser_exec[@]}"; do
+for path in "${engine_exec[@]}"; do
     [[ -f $path && -x $path && ! -L $path && ${musl_interpreter[$path]-} == "$musl_interp" ]] ||
-        fail "missing private musl executable or wrong interpreter: $path"
-done
-[[ -n ${musl_type[$busybox]-} && -x $busybox && ! -L $busybox ]] ||
-    fail 'missing private BusyBox executable'
-for path in "$runtime/bin/sh" "$runtime/bin/true"; do
-    [[ -L $path && $(realpath -e -- "$path") == "$busybox" ]] ||
-        fail "sandbox probe entry must resolve to private BusyBox: $path"
+        fail "missing runtime engine executable or unexpected interpreter tag: $path"
 done
 while IFS=$'\t' read -r path name dep; do
     [[ ${musl_dso_soname[$dep]+yes} == yes ]] ||

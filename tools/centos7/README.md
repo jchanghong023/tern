@@ -35,7 +35,7 @@ The bundled X11 compose and locale tables come from the pinned CentOS 7 `libX11-
 
 The bundle includes precompiled ABKit 0.2.11 for musl and its private runtime. Open a browser block in Tern and use the usual split controls to place it alongside a terminal or another block. The archive can be installed and launched offline, but websites still need network access.
 
-The browser runs without root, but the host must allow unprivileged user namespaces and provide a working sandbox. If ABHost is missing or fails, the browser reports an error rather than falling back to an in-process engine. Existing system HTTP(S) proxy settings are preserved; custom proxies for individual pages are not supported in this bundle. Browser operation on the target CentOS systems has not yet been verified.
+The browser runs with the ordinary user's permissions, without root. It has no process sandbox and does not require user namespaces or bubblewrap; visit only trusted content. If ABHost is missing or fails, the browser reports an error rather than falling back to an in-process engine. Existing system HTTP(S) proxy settings are preserved; custom proxies for individual pages are not supported in this bundle. Browser operation on the target CentOS systems has not yet been verified.
 
 ### Choose a launch mode
 

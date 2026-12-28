@@ -13,9 +13,19 @@ base=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")
 bundle=$(realpath -e -- "$1")
 browser=$bundle/browser
 runtime=$browser/runtime
+original=$browser/engine
+view=$runtime/engine
 cache=$CENTOS7_CACHE/browser-runtime
 lock=$base/browser-runtime.lock.tsv
-[[ -x $browser/engine/ABHost ]] || fail 'stage the official ABKit engine first'
+[[ -x $original/ABHost ]] || fail 'stage the official ABKit engine first'
+
+# WebKit and GStreamer look up helpers by their published names. Keep those
+# names for launchers and move only the derived ELF names, preserving $ORIGIN.
+declare -A helpers=(
+    [ABWebProcess]=1
+    [ABNetworkProcess]=1
+    [lib/gstreamer-1.0/gst-plugin-scanner]=1
+)
 
 if (( !verify )); then
     mkdir -p -- "$cache/downloads"
@@ -24,6 +34,14 @@ if (( !verify )); then
     work=$(mktemp -d -- "$cache/.prepare.XXXXXXXX")
     trap 'rm -rf -- "$work"' EXIT
     mkdir -- "$runtime"
+    mkdir -- "$runtime/lib"
+    cp -al -- "$original" "$view"
+    for path in "${!helpers[@]}"; do
+        mv -T -- "$view/$path" "$view/$path.elf"
+    done
+else
+    [[ -d $runtime && ! -L $runtime && -d $view && ! -L $view ]] ||
+        fail 'missing regular runtime or engine directory'
 fi
 
 check_hash() { printf '%s  %s\n' "$2" "$1" | sha256sum --check --status; }
@@ -41,8 +59,11 @@ copy_local() {
     fi
 }
 
-links=(lib/libc.musl-x86_64.so.1:ld-musl-x86_64.so.1 lib/libcap.so.2:libcap.so.2.78 bin/sh:busybox bin/true:busybox)
-declare -A expected=([SOURCES.tsv]=1 [bin/abhost-entry]=1)
+links=(
+    lib/ld-musl-x86_64.so.1:../engine/ld-musl-x86_64.so.1
+    lib/libc.musl-x86_64.so.1:ld-musl-x86_64.so.1
+)
+declare -A expected=([SOURCES.tsv]=1 [engine]=1 [etc/ld-musl-x86_64.path]=1)
 while IFS=$'\t' read -r url sha member output mode _; do
     case $url in ''|\#*) continue ;; esac
     expected[$output]=1
@@ -81,19 +102,45 @@ for link in "${links[@]}"; do
 done
 
 copy_local "$lock" "$runtime/SOURCES.tsv" 0644
-copy_local "$base/browser-runtime-entry.sh" "$runtime/bin/abhost-entry" 0755
 copy_local "$base/browser-host.sh" "$browser/ABHost" 0755
+# The loader uses the directory above its own directory as its configuration
+# prefix. An empty path file stops it from falling back to system libraries.
+copy_local /dev/null "$runtime/etc/ld-musl-x86_64.path" 0644
+for path in "${!helpers[@]}"; do
+    copy_local "$base/browser-runtime-entry.sh" "$view/$path" 0755
+    expected[engine/$path]=1
+done
 
 if (( verify )); then
-    [[ -d $runtime && ! -L $runtime ]] || fail "not a regular runtime directory: $runtime"
-    for path in "${!expected[@]}"; do
-        while [[ $path == */* ]]; do
-            path=${path%/*}
-            [[ -d $runtime/$path && ! -L $runtime/$path ]] || fail "not a regular runtime directory: $path"
-        done
-    done
-    find "$runtime" -mindepth 1 ! -type d -printf '%P\0' |
+    find "$original" -mindepth 1 -printf '%P\0' | {
         while IFS= read -r -d '' path; do
-            [[ ${expected[$path]:-} ]] || fail "unexpected runtime member: $path"
+            from=$original/$path
+            target=$path
+            if [[ ${helpers[$path]:-} ]]; then target=$path.elf; fi
+            to=$view/$target
+            expected[engine/$target]=1
+            if [[ -L $from ]]; then
+                [[ -L $to && $(readlink -- "$from") == "$(readlink -- "$to")" ]] ||
+                    fail "derived engine symlink differs from original: $path"
+            elif [[ -d $from ]]; then
+                [[ -d $to && ! -L $to ]] || fail "missing regular derived engine directory: $path"
+            else
+                check_file "$to" "$(stat -c '%a' -- "$from")"
+                [[ $from -ef $to ]] || cmp -s -- "$from" "$to" ||
+                    fail "derived engine file differs from original: $path"
+            fi
         done
+        for path in "${!expected[@]}"; do
+            while [[ $path == */* ]]; do
+                path=${path%/*}
+                [[ -d $runtime/$path && ! -L $runtime/$path ]] ||
+                    fail "not a regular runtime directory: $path"
+                expected[$path]=1
+            done
+        done
+        find "$runtime" -mindepth 1 -printf '%P\0' |
+            while IFS= read -r -d '' path; do
+                [[ ${expected[$path]:-} ]] || fail "unexpected runtime member: $path"
+            done
+    }
 fi
