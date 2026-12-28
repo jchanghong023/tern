@@ -21,7 +21,7 @@ The recipe writes `dist/tern-<version>-centos7-x86_64.tar.gz` and its `.tar.gz.s
 CentOS 7.9 x86_64 is the minimum baseline. The same archive is expected to work on CentOS Linux 8 x86_64, but that has not been verified. Both require an ordinary account with a working X11 `DISPLAY` and the host's `tcsh` package (`/bin/csh` and `/bin/tcsh`) already available. Running the archive requires no root, SSH, network downloads or system installation. Copy both files to the same directory and substitute the version from your archive:
 
 ```csh
-set bundle = tern-1.0.4-centos7-x86_64
+set bundle = tern-1.0.6-centos7-x86_64
 sha256sum -c "${bundle}.tar.gz.sha256" && \
     tar -xzf "${bundle}.tar.gz" && \
     ./${bundle}/run.csh
@@ -33,7 +33,7 @@ The bundled X11 compose and locale tables come from the pinned CentOS 7 `libX11-
 
 ### Choose a launch mode
 
-All three launchers are in the same archive. Execute them rather than sourcing them. Each selects `TERN_CENTOS7_MODE` only for that launch, leaves the caller's environment and saved settings alone, and accepts the same Tern arguments. Quote paths with spaces, for example `"/path with spaces/tern-1.0.4-centos7-x86_64/run.csh" --version`.
+All three launchers are in the same archive. Execute them rather than sourcing them. Each selects `TERN_CENTOS7_MODE` only for that launch, leaves the caller's environment and saved settings alone, and accepts the same Tern arguments. Quote paths with spaces, for example `"/path with spaces/${bundle}/run.csh" --version`.
 
 | Launcher | Mode | When to use it |
 | --- | --- | --- |
