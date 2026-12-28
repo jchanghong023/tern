@@ -20,6 +20,14 @@ loader=$(realpath -e -- "$cache/loader/prefix")
 readonly bundle_dir=tern-$TERN_VERSION-centos7-x86_64
 readonly archive=$bundle_dir.tar.gz
 [[ -f $input ]] || fail "missing Tern release ELF: $input"
+{
+    IFS= read -r _
+    IFS=$'\t' read -r locale_rpm locale_sha locale_url _
+} < "$base/x11-locale.lock.tsv"
+locale_archive=$cache/rpms/$locale_rpm
+[[ -f $locale_archive ]] || fail "missing $locale_rpm; run setup.sh first"
+printf '%s  %s\n' "$locale_sha" "$locale_archive" | sha256sum --check --status ||
+    fail "SHA-256 mismatch for $locale_archive; remove that RPM before rerunning setup.sh"
 
 mkdir -p -- dist
 out=$root/dist
@@ -81,23 +89,42 @@ record "$stage/licenses/mesa" 'mesa/prefix/share/licenses/mesa' 'rebuilt Mesa so
 install -Dm 0644 -- "$mesa/mesa.provenance" "$stage/provenance/mesa/mesa.provenance"
 record "$stage/provenance/mesa/mesa.provenance" 'mesa/prefix/mesa.provenance' 'patched Mesa source and patch'
 
+cp -a -- "$sysroot/usr/share/X11/xkb" "$stage/share/X11/xkb"
+
+# Use the verified CentOS 7 RPM, not data extracted by a previous run.
+mkdir -p -- "$work/locale-rpm" "$stage/licenses/centos7/$locale_rpm"
+(
+    cd -- "$work/locale-rpm"
+    rpm2cpio "$locale_archive" | cpio -idm --quiet --no-absolute-filenames --no-preserve-owner
+    cp -a --parents -- usr/share/doc "$stage/licenses/centos7/$locale_rpm"
+)
+locale=$stage/share/X11/locale
+mv -- "$work/locale-rpm/usr/share/X11/locale" "$locale"
+printf '\nC.utf8\t\ten_US.UTF-8\n' >> "$locale/locale.alias"
+record "$locale" "$locale_rpm:usr/share/X11/locale" "$locale_rpm"
+record "$locale/locale.alias" "$locale_rpm:usr/share/X11/locale/locale.alias" "$locale_rpm (added C.utf8 alias)"
+
+# libxkbcommon expands %S using the bundle's XLOCALEDIR. Keep the includes in
+# place so locale-specific rules still follow the shared table.
+compose_include='^([[:blank:]]*include[[:blank:]]+")/usr/share/X11/locale/'
+grep -lZE -- "$compose_include" "$locale"/*/Compose > "$work/compose-includes"
+while IFS= read -r -d '' compose; do
+    sed -Ei "s|$compose_include|\1%S/|" "$compose"
+    record "$compose" "$locale_rpm:usr/share/X11/locale/${compose#"$locale/"}" "$locale_rpm (relocated Compose include)"
+done < "$work/compose-includes"
+
 # Tern embeds its UI fonts. Its portable system-font scanner also looks at
 # XDG_DATA_DIRS, so ship the same architecture-independent base fallback.
-cp -a -- "$sysroot/usr/share/X11/xkb" "$stage/share/X11/xkb"
-cp -a -- /usr/share/X11/locale "$stage/share/X11/locale"
 font=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 install -Dm 0644 -- "$font" "$stage/share/fonts/DejaVuSans.ttf"
-record "$stage/share/X11/locale" /usr/share/X11/locale 'libx11-data (provenance/noarch-data.tsv)'
 record "$stage/share/fonts/DejaVuSans.ttf" "$font" 'fonts-dejavu-core (provenance/noarch-data.tsv)'
-for package in libx11-data fonts-dejavu-core; do
-    notice=/usr/share/doc/$package/copyright
-    install -Dm 0644 -- "$notice" "$stage/licenses/$package/copyright"
-    record "$stage/licenses/$package/copyright" "$notice" "$package (provenance/noarch-data.tsv)"
-done
+notice=/usr/share/doc/fonts-dejavu-core/copyright
+install -Dm 0644 -- "$notice" "$stage/licenses/fonts-dejavu-core/copyright"
+record "$stage/licenses/fonts-dejavu-core/copyright" "$notice" 'fonts-dejavu-core (provenance/noarch-data.tsv)'
 {
     printf 'binary_package\tversion\tarchitecture\tsource_package\tsource_version\n'
     dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}\n' \
-        libx11-data fonts-dejavu-core
+        fonts-dejavu-core
 } > "$stage/provenance/noarch-data.tsv"
 
 host_glibc() {
@@ -210,6 +237,7 @@ while IFS=$'\t' read -r rpm sha url destination; do
     (( ${#rpm_inputs[@]} )) || break
 done < "$base/rpms.lock"
 (( ${#rpm_inputs[@]} == 0 )) || fail "unattributed CentOS paths: ${rpm_inputs[*]}"
+printf '%s\t%s\t%s\n' "$locale_rpm" "$locale_sha" "$locale_url" >> "$stage/provenance/centos7/packages.tsv"
 
 { head -n 1 "$sources"; tail -n +2 "$sources" | sort; } > "$work/sources.tsv"
 mv -- "$work/sources.tsv" "$sources"

@@ -1,0 +1,2 @@
+rpm	sha256	url	destination
+libX11-common-1.6.7-5.el7_9.noarch.rpm	70bbd71ba6462d9f6702322739a79ddf57ab8a23f41a3ae1e2c47feacb60d0d1	https://vault.centos.org/7.9.2009/updates/x86_64/Packages/libX11-common-1.6.7-5.el7_9.noarch.rpm	x11-locale

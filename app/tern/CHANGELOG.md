@@ -25,6 +25,10 @@ versions (`src/changelog.rs`).
 
 - Files: opening a file from a slow folder no longer freezes the window, and late results no longer replace newer selections
 
+#### Linux
+
+- The CentOS offline bundle no longer prints dead_hamza keysym errors at startup
+
 ### Removed
 
 - Files and Explorer no longer show live Git badges or branch summaries while browsing; Git views, editor markers and automatic fetching still work

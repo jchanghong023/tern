@@ -12,6 +12,14 @@ sysroot=$(realpath -e -- "$CENTOS7_CACHE/sysroot")
 [[ $stage != / && $sysroot != / && $stage != "$sysroot" && $stage != "$sysroot/"* && $sysroot != "$stage/"* ]] ||
     fail 'staging and sysroot must be separate trees'
 [[ $stage != *:* ]] || fail 'bundle path cannot contain a colon'
+locale=$stage/share/X11/locale
+[[ -d $locale && ! -L $locale ]] || fail 'missing bundle directory: share/X11/locale'
+[[ -z $(find "$locale" ! -type d ! -type f -print -quit) ]] ||
+    fail 'bundled X11 locale data must contain only regular files and directories'
+# Hash the pinned RPM payload after adding the C.utf8 alias and relocating Compose includes.
+digest=$(cd -- "$locale" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
+[[ ${digest%% *} == 4f101530c3b3616191e6e7b9d48fabd6f0387dc5f845eaf3272de165c616d947 ]] ||
+    fail 'bundled X11 locale data does not match the pinned payload'
 for script in run.csh run-fast.csh run-safe.csh diagnose.csh bin/launch.sh bin/with-xdg-runtime.sh; do
     [[ -f $stage/$script && -x $stage/$script && ! -L $stage/$script ]] ||
         fail "missing executable bundle script: $script"
@@ -60,6 +68,7 @@ for line in \
     'unset VK_ADD_DRIVER_FILES VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE' \
     'export STENCIL_DISPLAY_SERVER=x11 STENCIL_GPU_API=vulkan STENCIL_GPU=cpu' \
     'export VK_DRIVER_FILES="$root/icd/lvp_icd.json" VK_ICD_FILENAMES="$root/icd/lvp_icd.json"' \
+    'export XKB_CONFIG_ROOT="$root/share/X11/xkb" XLOCALEDIR="$root/share/X11/locale"' \
     "export VK_LAYER_PATH=\"\$root/layers\" VK_IMPLICIT_LAYER_PATH=\"\$root/layers\" VK_LOADER_LAYERS_DISABLE='*'"; do
     grep -Fxq -- "$line" "$stage/bin/launch.sh" || fail "launcher isolation contract missing: $line"
 done

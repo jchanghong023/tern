@@ -29,6 +29,8 @@ sha256sum -c "${bundle}.tar.gz.sha256" && \
 
 The bundle loads private libraries and uses Mesa Lavapipe for CPU rendering. It uses the host's glibc and X11 display; it does not install system libraries. This is an unofficial build and does not auto-update.
 
+The bundled X11 compose and locale tables come from the pinned CentOS 7 `libX11-common-1.6.7-5.el7_9.noarch.rpm` to match the bundled `libxkbcommon`. Tables that include the shared Compose rules use `%S` to resolve them inside the bundle, not under the host's `/usr/share/X11/locale`; language-specific rules are preserved. The bundle also aliases `C.utf8` to `en_US.UTF-8` so Compose and dead keys work with `LANG=C.utf8`. The RPM attribution and license notices are recorded under `provenance/centos7/` and `licenses/centos7/`; the remaining host noarch data is the DejaVu fallback font listed in `provenance/noarch-data.tsv`.
+
 ### Choose a launch mode
 
 All three launchers are in the same archive. Execute them rather than sourcing them. Each selects `TERN_CENTOS7_MODE` only for that launch, leaves the caller's environment and saved settings alone, and accepts the same Tern arguments. Quote paths with spaces, for example `"/path with spaces/tern-1.0.4-centos7-x86_64/run.csh" --version`.
@@ -70,6 +72,8 @@ This costs roughly `width x height x 4` bytes for the client cache plus a simila
 The separate input fallback in this package uses traditional X11 input when the server lacks XI2.2. Behavior on XI2.2 and newer servers is unchanged. Touch, fine scrolling and other XI features are limited, and Chinese input depends on XIM. The old WSL run below predates the Mesa fix and does not validate these fallbacks on the company Exceed server. Native Linux 3.10 has not been tested.
 
 Not yet re-checked on the company Exceed server: arrow keys are now read from the server's core keyboard map when XKB is absent, Files/Explorer file opening no longer blocks the window while a slow path resolves (late results are dropped), and a first launch uses lighter defaults (CPU rendering, lower frame rate, reduced motion) without changing saved settings.
+
+The bundled compose table now comes from CentOS 7 `libX11-common` instead of the Ubuntu host's `libx11-data`, with `C.utf8` aliased to `en_US.UTF-8` in `locale.alias`, so the dead_hamza compose rules unsupported by the bundled `libxkbcommon` are no longer loaded at startup. This changes only compose-key data; XKB keymap reading and its layout fallback are unchanged.
 
 ## Prior WSL run (Tern v1.0.4)
 

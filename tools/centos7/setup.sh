@@ -7,10 +7,12 @@ fail() { printf 'centos7 setup: %s\n' "$*" >&2; exit 1; }
 [[ ${ID:-} == ubuntu && ${VERSION_ID:-} == 26.04 && $(uname -m) == x86_64 ]] ||
     fail 'Ubuntu 26.04 x86_64 is required.'
 [[ ${CENTOS7_CACHE:-} == /* ]] || fail 'Set CENTOS7_CACHE to an absolute cache directory.'
-lock=$(dirname -- "${BASH_SOURCE[0]}")/rpms.lock
+base=$(dirname -- "${BASH_SOURCE[0]}")
+lock=$base/rpms.lock
+locale_lock=$base/x11-locale.lock.tsv
 
 # Only the dependencies used by setup, the build and the offline bundle.
-packages=(binutils ca-certificates clang cmake cpio curl fonts-dejavu-core gcc jq libx11-data libc6-dev
+packages=(binutils ca-certificates clang cmake cpio curl fonts-dejavu-core gcc jq libc6-dev
     make ninja-build patchelf pkg-config rpm2cpio unzip zstd)
 missing=()
 for package in "${packages[@]}"; do
@@ -34,6 +36,7 @@ mkdir -p -- "$CENTOS7_CACHE/rpms"
 cache=$(realpath -- "$CENTOS7_CACHE")
 exec 9>>"$cache/.setup.lock"
 flock 9
+# The bundle-only locale RPM must not invalidate the compiler or Mesa inputs.
 fingerprint=$(sha256sum < "$lock")
 fingerprint=${fingerprint%% *}
 
@@ -50,24 +53,26 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir -- "$work/sysroot" "$work/cxx" "$work/devtoolset"
 
 # Vault URLs and SHA-256 are pinned from the verified EL7 and SCL archives.
-while IFS=$'\t' read -r package sha url tree; do
-    [[ $package != rpm ]] || continue
-    rpm=$cache/rpms/$package
-    if [[ ! -f $rpm ]]; then
-        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --output "$work/$package" "$url"
-        printf '%s  %s\n' "$sha" "$work/$package" | sha256sum --check --status ||
-            fail "SHA-256 mismatch for download $package."
-        mv -T --update=none-fail -- "$work/$package" "$rpm"
-    else
-        printf '%s  %s\n' "$sha" "$rpm" | sha256sum --check --status ||
-            fail "SHA-256 mismatch for cached $rpm; remove that RPM before rerunning."
-    fi
-    [[ ! -d $cache/$tree ]] || continue
-    dest=$work/sysroot
-    [[ $tree != cxx ]] || dest=$work/devtoolset
-    (cd "$dest" && rpm2cpio "$rpm" | cpio -idm --quiet --no-absolute-filenames --no-preserve-owner)
-done < "$lock"
+for rpm_lock in "$lock" "$locale_lock"; do
+    while IFS=$'\t' read -r package sha url tree; do
+        [[ $package != rpm ]] || continue
+        rpm=$cache/rpms/$package
+        if [[ ! -f $rpm ]]; then
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                --output "$work/$package" "$url"
+            printf '%s  %s\n' "$sha" "$work/$package" | sha256sum --check --status ||
+                fail "SHA-256 mismatch for download $package."
+            mv -T --update=none-fail -- "$work/$package" "$rpm"
+        else
+            printf '%s  %s\n' "$sha" "$rpm" | sha256sum --check --status ||
+                fail "SHA-256 mismatch for cached $rpm; remove that RPM before rerunning."
+        fi
+        [[ $tree != x11-locale && ! -d $cache/$tree ]] || continue
+        dest=$work/$tree
+        [[ $tree != cxx ]] || dest=$work/devtoolset
+        (cd "$dest" && rpm2cpio "$rpm" | cpio -idm --quiet --no-absolute-filenames --no-preserve-owner)
+    done < "$rpm_lock"
+done
 
 if [[ ! -d $cache/sysroot ]]; then
     # GCC ships absolute libgcc symlinks that would otherwise resolve on Ubuntu.
