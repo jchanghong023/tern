@@ -60,7 +60,7 @@ use std::{
 	cell::{Cell, RefCell},
 	collections::{HashMap, VecDeque},
 	io::{BufRead, BufReader, Write},
-	path::{Path, PathBuf},
+	path::PathBuf,
 	process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
 	rc::{Rc, Weak},
 	sync::Arc,
@@ -94,8 +94,13 @@ type Answered = Box<dyn FnOnce(Answer)>;
 enum Incoming {
 	/// A message of the host's standard output.
 	Message(Message),
-	/// The host exited (or its output broke): why.
-	Exited(String),
+	/// The host exited (or its output broke).
+	Exited {
+		why:     String,
+		/// The host closed its output and its process was reaped.
+		#[cfg(target_os = "linux")]
+		stopped: bool,
+	},
 	/// A deadline of the host's pool passed ([`Host::tend`]).
 	Due,
 	/// What the presentation channel's thread left to the main thread.
@@ -255,6 +260,9 @@ pub struct Host {
 	channel:          Channel,
 	/// The host's process id.
 	pid:              u32,
+	/// The isolated host's control files, frame buffers, and wake sockets.
+	#[cfg(target_os = "linux")]
+	ipc:              RefCell<Option<tempfile::TempDir>>,
 	/// The display's clock, which ticks the host while it presents a
 	/// visible page.
 	#[cfg(not(target_os = "linux"))]
@@ -316,7 +324,7 @@ impl Host {
 	}
 
 	/// Target presentation FPS for shared-memory arenas.
-	pub(super) fn target_fps(&self) -> u32 {
+	fn target_fps(&self) -> u32 {
 		#[cfg(not(target_os = "linux"))]
 		{
 			self
@@ -329,9 +337,22 @@ impl Host {
 		}
 	}
 
-	/// Sender and wake handle for a block's shared-memory consumer thread.
-	fn shm_waker(&self) -> (flume::Sender<Incoming>, Wake) {
-		(self.heard.clone(), self.wake.clone())
+	/// Creates a block's arena in the directory shared with this host.
+	fn create_arena(&self, block: u64, flags: u32) -> Result<Arc<shm::ShmArena>, String> {
+		#[cfg(target_os = "linux")]
+		let ipc = self.ipc.borrow();
+		#[cfg(target_os = "linux")]
+		let directory = ipc.as_ref().map(tempfile::TempDir::path);
+		#[cfg(not(target_os = "linux"))]
+		let directory = None;
+		shm::ShmArena::create(
+			block,
+			flags,
+			self.target_fps(),
+			directory,
+			self.heard.clone(),
+			self.wake.clone(),
+		)
 	}
 
 	/// Whether it opens a page's Web Inspector in a block of its own, as
@@ -356,8 +377,26 @@ impl Host {
 			"no ABHost is installed (~/.o2/lib/abkit; STENCIL_WEBKIT_DIR names the directory of a \
 			 build)",
 		)?;
+		let mut command = Command::new(executable);
+		#[cfg(target_os = "linux")]
+		let ipc = if required() {
+			use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+			let directory = tempfile::Builder::new()
+				.prefix("stencil-abkit.")
+				.rand_bytes(8)
+				.permissions(Permissions::from_mode(0o700))
+				.tempdir_in("/dev/shm")
+				.map_err(|e| {
+					format!("Cannot create ABHost's private IPC directory in /dev/shm: {e}")
+				})?;
+			command.env("STENCIL_WEBKIT_IPC_DIR", directory.path());
+			Some(directory)
+		} else {
+			None
+		};
 		let channel = Channel::open()?;
-		let launched = match launch(&executable, &wake, &channel) {
+		let launched = match launch(command, &wake, &channel) {
 			Ok(launched) => launched,
 			Err(why) => {
 				channel.close();
@@ -374,6 +413,8 @@ impl Host {
 			pages: RefCell::default(),
 			channel,
 			pid: launched.pid,
+			#[cfg(target_os = "linux")]
+			ipc: RefCell::new(ipc),
 			#[cfg(not(target_os = "linux"))]
 			clock: caps.clock,
 			shown: Cell::new(0),
@@ -588,7 +629,7 @@ impl Host {
 						then(answer);
 					}
 				},
-				Incoming::Exited(why) => self.lost(&why),
+				Incoming::Exited { why, .. } => self.lost(&why),
 				Incoming::Due => self.tend(),
 				#[cfg(target_os = "macos")]
 				Incoming::Present(event) => self.presented(event),
@@ -685,6 +726,8 @@ impl Host {
 			page.lost(why);
 		}
 		self.empty();
+		#[cfg(target_os = "linux")]
+		self.ipc.take();
 	}
 }
 
@@ -714,6 +757,55 @@ pub fn drain() {
 			.all
 			.retain(|host| !host.ended() || Rc::strong_count(host) > 1);
 	});
+}
+
+/// Releases browser IPC before Linux exits. Pages may still write frames:
+/// let the existing child reader confirm EOF and reap the host before
+/// deleting the directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn close_ipc() {
+	use std::time::{Duration, Instant};
+
+	HOSTS.with_borrow(|hosts| {
+		let mut isolated = hosts.all.iter().filter(|host| host.ipc.borrow().is_some());
+		let Some(first) = isolated.next() else {
+			return;
+		};
+		let deadline = Instant::now() + Duration::from_millis(150);
+		for host in std::iter::once(first).chain(isolated) {
+			host.requests.take();
+		}
+		for host in &hosts.all {
+			let Some(directory) = host.ipc.take() else {
+				continue;
+			};
+			let mut stopped = false;
+			while Instant::now() < deadline {
+				match host.incoming.recv_deadline(deadline) {
+					Ok(Incoming::Exited { stopped: confirmed, .. }) => {
+						stopped = confirmed;
+						break;
+					},
+					Ok(_) => {},
+					Err(_) => break,
+				}
+			}
+			if !stopped {
+				let path = directory.keep();
+				tracing::warn!(path = %path.display(), "ABHost exit was not confirmed; its IPC files may remain");
+				continue;
+			}
+			if let Err(error) = directory.close() {
+				tracing::warn!(%error, "cannot remove the ABHost IPC directory");
+			}
+		}
+	});
+}
+
+/// Whether Linux must use the isolated host instead of an in-process engine.
+#[cfg(target_os = "linux")]
+pub(crate) fn required() -> bool {
+	std::env::var_os("STENCIL_WEBKIT_REQUIRE_AGENT").is_some_and(|v| v == "1")
 }
 
 /// Why ABKit was given up, once it was (main thread): what serves the
@@ -829,13 +921,12 @@ struct Launched {
 	pid:      u32,
 }
 
-/// Runs `executable` as a host presenting through `channel`, with its
+/// Runs `command` as a host presenting through `channel`, with its
 /// threads and the channel's; they call `wake` when they heard something.
 ///
 /// # Errors
 /// The process or a thread does not start.
-fn launch(executable: &Path, wake: &Wake, channel: &Channel) -> Result<Launched, String> {
-	let mut command = Command::new(executable);
+fn launch(mut command: Command, wake: &Wake, channel: &Channel) -> Result<Launched, String> {
 	if let Some(data) = data_dir() {
 		command.arg("--data-dir").arg(data);
 	}
@@ -939,12 +1030,21 @@ fn read(
 			tracing::warn!(%words, "the web host's last words");
 		}
 	}
+	#[cfg(target_os = "linux")]
+	let stopped = broke.is_none() && status.is_ok();
 	let why = match (broke, status) {
 		(Some(broke), _) => format!("The web engine's host process broke off ({broke})"),
 		(None, Ok(status)) => format!("The web engine's host process ended ({status})"),
 		(None, Err(error)) => format!("The web engine's host process ended ({error})"),
 	};
-	if heard.send(Incoming::Exited(why)).is_ok() {
+	if heard
+		.send(Incoming::Exited {
+			why,
+			#[cfg(target_os = "linux")]
+			stopped,
+		})
+		.is_ok()
+	{
 		wake.wake();
 	}
 }

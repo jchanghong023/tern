@@ -1116,6 +1116,8 @@ pub(crate) fn finish_exit_work() {
 	for work in queued {
 		work();
 	}
+	#[cfg(all(target_os = "linux", feature = "webview"))]
+	webengine::agent::close_ipc();
 }
 
 /// Runs the AppKit application, opening the first window with `options`

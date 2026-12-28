@@ -172,12 +172,17 @@ impl WebViews {
 		store: WebStore<'_>,
 		proxy: Option<WebProxy<'_>>,
 	) -> WebViewId {
+		let id = WebViewId::next();
+		let require_agent = crate::webengine::agent::required();
+		if require_agent && proxy.is_some() {
+			self.report(id, WebViewEvent::Failed("ABHost does not support per-page proxies".into()));
+			return id;
+		}
 		let proxied = proxy.and_then(|proxy| engine::proxied_name(store, proxy));
 		let (store, family) = match &proxied {
 			Some(name) => (WebStore::Named(name), engine::store_dir(store)),
 			None => (store, None),
 		};
-		let id = WebViewId::next();
 		let shared = &win.shared;
 		let made = match (win.wayland(), win.x11()) {
 			(Some(toplevel), _) => {
@@ -226,13 +231,13 @@ impl WebViews {
 			grabbing: RefCell::new(None),
 		});
 		self.views.borrow_mut().push(Rc::clone(&web));
-		// Opt-in out-of-process ABHost over shared-memory arena
-		// (`STENCIL_WEBKIT=agent`), falling back to in-process WPE/GTK when
-		// ABHost is unavailable or older than `shm`.
-		let use_agent = proxy.is_none()
-			&& std::env::var_os("STENCIL_WEBKIT").is_some_and(|v| v == "agent")
-			&& crate::webengine::agent::verdict().is_none()
-			&& crate::webengine::wpe::host().is_some();
+		// A bundle with a private engine requires out-of-process ABHost.
+		// The ordinary opt-in still falls back when ABHost is unavailable.
+		let use_agent = require_agent
+			|| (proxy.is_none()
+				&& std::env::var_os("STENCIL_WEBKIT").is_some_and(|v| v == "agent")
+				&& crate::webengine::agent::verdict().is_none()
+				&& crate::webengine::wpe::host().is_some());
 		if use_agent {
 			let waker = std::sync::Arc::clone(&shared.waker);
 			let wake = stencil_thread::Wake::new(move || {
@@ -250,6 +255,11 @@ impl WebViews {
 					if !url.is_empty() && !resumed {
 						web.with_page(|page| page.load(url));
 					}
+					return id;
+				},
+				Err(why) if require_agent => {
+					tracing::warn!(error = %why, "required ABHost is unavailable");
+					self.report(id, WebViewEvent::Failed(why));
 					return id;
 				},
 				Err(why) => {

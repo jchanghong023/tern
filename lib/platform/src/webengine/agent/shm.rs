@@ -17,6 +17,7 @@
 use std::ffi::c_void;
 use std::{
 	mem::{offset_of, size_of},
+	path::Path,
 	ptr,
 	sync::{
 		Arc,
@@ -517,13 +518,14 @@ impl ShmArena {
 		block: u64,
 		flags: u32,
 		fps: u32,
+		directory: Option<&Path>,
 		heard: flume::Sender<Incoming>,
 		wake: Wake,
 	) -> Result<Arc<Self>, String> {
 		let fps = fps.clamp(1, 240);
 		let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 		let pid = std::process::id();
-		let (fb_prefix, handles) = create_platform(pid, id)?;
+		let (fb_prefix, handles) = create_platform(pid, id, directory)?;
 
 		let arena = Arc::new(Self {
 			id,
@@ -1423,26 +1425,31 @@ impl Drop for ShmArena {
 }
 
 /// Creates the platform shared-memory control object and wake trigger.
-fn create_platform(pid: u32, id: u64) -> Result<(String, PlatformHandles), String> {
+fn create_platform(
+	pid: u32,
+	id: u64,
+	directory: Option<&Path>,
+) -> Result<(String, PlatformHandles), String> {
 	#[cfg(unix)]
 	{
 		// Keep POSIX paths short (< 104 bytes for macOS `sockaddr_un.sun_path`).
-		let shm_dir = {
+		let fallback;
+		let (shm_dir, sock_dir) = if let Some(directory) = directory {
+			(directory, directory)
+		} else {
+			fallback = short_temp_dir();
+			let shm_dir = fallback.as_path();
 			#[cfg(target_os = "linux")]
-			{
-				let dev_shm = std::path::Path::new("/dev/shm");
+			let shm_dir = {
+				let dev_shm = Path::new("/dev/shm");
 				if dev_shm.is_dir() && is_writable(dev_shm) {
-					dev_shm.to_path_buf()
+					dev_shm
 				} else {
-					short_temp_dir()
+					shm_dir
 				}
-			}
-			#[cfg(not(target_os = "linux"))]
-			{
-				short_temp_dir()
-			}
+			};
+			(shm_dir, fallback.as_path())
 		};
-		let sock_dir = short_temp_dir();
 		let tag = format!("abshm-{pid}-{id}");
 		let ctl_path = shm_dir
 			.join(format!("{tag}.ctl"))
@@ -1593,6 +1600,7 @@ fn create_platform(pid: u32, id: u64) -> Result<(String, PlatformHandles), Strin
 
 	#[cfg(windows)]
 	{
+		let _ = directory; // Windows uses named kernel objects.
 		use windows_sys::Win32::{
 			Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
 			System::{
@@ -1699,7 +1707,7 @@ mod tests {
 	#[test]
 	fn input_and_text_rings_round_trip_and_wrap() {
 		let (tx, _rx) = flume::unbounded();
-		let arena = ShmArena::create(1, FLAG_INPUT | FLAG_AUDIO, 60, tx, Wake::new(|| {}))
+		let arena = ShmArena::create(1, FLAG_INPUT | FLAG_AUDIO, 60, None, tx, Wake::new(|| {}))
 			.expect("shm arena should allocate");
 
 		assert!(arena.push_input(
@@ -1737,8 +1745,8 @@ mod tests {
 	#[test]
 	fn what_was_set_through_an_arena_outlives_its_closing() {
 		let (tx, _rx) = flume::unbounded();
-		let arena =
-			ShmArena::create(1, FLAG_INPUT, 60, tx, Wake::Noop).expect("shm arena should allocate");
+		let arena = ShmArena::create(1, FLAG_INPUT, 60, None, tx, Wake::Noop)
+			.expect("shm arena should allocate");
 		assert_eq!(arena.staged(), Staged::default());
 		arena.set_viewport(640, 480, 1.5);
 		arena.set_focus(true);
@@ -1757,7 +1765,7 @@ mod tests {
 	#[test]
 	fn an_arena_leaves_no_file_behind_of_a_host_that_crashed() {
 		let (tx, _rx) = flume::unbounded();
-		let arena = ShmArena::create(1, FLAG_FRAMEBUFFER, 60, tx, Wake::Noop)
+		let arena = ShmArena::create(1, FLAG_FRAMEBUFFER, 60, None, tx, Wake::Noop)
 			.expect("shm arena should allocate");
 		let framebuffer = std::path::PathBuf::from(format!("{}.fb.2", arena.fb_prefix));
 		let control = std::path::PathBuf::from(&arena.handles.ctl_path);
@@ -1773,7 +1781,7 @@ mod tests {
 	#[test]
 	fn audio_ring_wraps_cleanly() {
 		let (tx, _rx) = flume::unbounded();
-		let arena = ShmArena::create(2, FLAG_AUDIO, 60, tx, Wake::new(|| {}))
+		let arena = ShmArena::create(2, FLAG_AUDIO, 60, None, tx, Wake::new(|| {}))
 			.expect("shm arena should allocate");
 		let hdr = arena.header();
 		hdr.audio_sample_rate.store(48_000, Ordering::Relaxed);
@@ -1900,7 +1908,7 @@ mod tests {
 		// 3. Create Rust `ShmArena` and present the block to it.
 		let (heard, incoming) = flume::unbounded();
 		let flags = FLAG_FRAMEBUFFER | FLAG_PIXEL_RGBA8 | FLAG_INPUT | FLAG_AUDIO;
-		let arena = ShmArena::create(block, flags, 60, heard, Wake::new(|| {})).unwrap();
+		let arena = ShmArena::create(block, flags, 60, None, heard, Wake::new(|| {})).unwrap();
 		let id = req_id;
 		req_id += 1;
 		send(

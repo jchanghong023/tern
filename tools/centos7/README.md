@@ -31,6 +31,12 @@ The bundle loads private libraries and uses Mesa Lavapipe for CPU rendering. It 
 
 The bundled X11 compose and locale tables come from the pinned CentOS 7 `libX11-common-1.6.7-5.el7_9.noarch.rpm` to match the bundled `libxkbcommon`. Tables that include the shared Compose rules use `%S` to resolve them inside the bundle, not under the host's `/usr/share/X11/locale`; language-specific rules are preserved. The bundle also aliases `C.utf8` to `en_US.UTF-8` so Compose and dead keys work with `LANG=C.utf8`. The RPM attribution and license notices are recorded under `provenance/centos7/` and `licenses/centos7/`; the remaining host noarch data is the DejaVu fallback font listed in `provenance/noarch-data.tsv`.
 
+### Browser blocks
+
+The bundle includes precompiled ABKit 0.2.11 for musl and its private runtime. Open a browser block in Tern and use the usual split controls to place it alongside a terminal or another block. The archive can be installed and launched offline, but websites still need network access.
+
+The browser runs without root, but the host must allow unprivileged user namespaces and provide a working sandbox. If ABHost is missing or fails, the browser reports an error rather than falling back to an in-process engine. Existing system HTTP(S) proxy settings are preserved; custom proxies for individual pages are not supported in this bundle. Browser operation on the target CentOS systems has not yet been verified.
+
 ### Choose a launch mode
 
 All three launchers are in the same archive. Execute them rather than sourcing them. Each selects `TERN_CENTOS7_MODE` only for that launch, leaves the caller's environment and saved settings alone, and accepts the same Tern arguments. Quote paths with spaces, for example `"/path with spaces/${bundle}/run.csh" --version`.

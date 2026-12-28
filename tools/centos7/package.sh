@@ -239,6 +239,9 @@ done < "$base/rpms.lock"
 (( ${#rpm_inputs[@]} == 0 )) || fail "unattributed CentOS paths: ${rpm_inputs[*]}"
 printf '%s\t%s\t%s\n' "$locale_rpm" "$locale_sha" "$locale_url" >> "$stage/provenance/centos7/packages.tsv"
 
+CENTOS7_CACHE=$cache bash "$base/browser.sh" "$stage"
+CENTOS7_CACHE=$cache bash "$base/browser-runtime.sh" "$stage"
+
 { head -n 1 "$sources"; tail -n +2 "$sources" | sort; } > "$work/sources.tsv"
 mv -- "$work/sources.tsv" "$sources"
 CENTOS7_CACHE=$cache bash "$base/verify.sh" "$stage"

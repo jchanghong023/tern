@@ -40,6 +40,10 @@ export XKB_CONFIG_ROOT="$root/share/X11/xkb" XLOCALEDIR="$root/share/X11/locale"
 export XDG_DATA_DIRS="$root/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export SHELL=/bin/tcsh
 
+# Only the separate ABHost process can load the bundled musl WebKit.
+export STENCIL_WEBKIT=agent STENCIL_WEBKIT_REQUIRE_AGENT=1
+export STENCIL_WEBKIT_DIR="$root/browser"
+
 # A transient XDG_RUNTIME_DIR is per invocation. Give the daemon and later CLI
 # calls a stable socket while still honoring an explicitly isolated instance.
 export TERN_DAEMON_SOCKET="${TERN_DAEMON_SOCKET:-${TERN_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/Tern}/daemon.sock}"

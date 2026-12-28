@@ -1175,8 +1175,7 @@ impl Inner {
 			#[cfg(target_os = "linux")]
 			let flags = shm::FLAG_FRAMEBUFFER | shm::FLAG_INPUT | shm::FLAG_AUDIO;
 
-			let (heard, wake) = self.host.shm_waker();
-			match shm::ShmArena::create(block, flags, self.host.target_fps(), heard, wake) {
+			match self.host.create_arena(block, flags) {
 				Ok(arena) => {
 					to["shm"] = arena.spec();
 					self.shm.replace(Some(arena));

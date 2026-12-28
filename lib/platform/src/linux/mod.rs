@@ -206,6 +206,8 @@ pub fn run(options: &WindowOptions, app: Box<dyn App>) -> ! {
 /// Reports a fatal host error and exits.
 fn fail(message: &str) -> ! {
 	tracing::error!("{message}");
+	#[cfg(feature = "webview")]
+	crate::webengine::agent::close_ipc();
 	std::process::exit(1)
 }
 

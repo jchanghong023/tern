@@ -1,0 +1,12 @@
+product abkit
+version 0.2.11
+channel stable
+source stencil-hq/abkit@a34e843e43b5137c11ef20ebd4a29be2ab9f0ae0
+file cf7ec081eb2f3bdf7656fcbdfc41512a80f1dcd5add4cc3d7ce586817f5da3ca 177556132 macos-arm64 abkit-0.2.11-darwin-arm64.tar.gz
+file 00d02c9ccd5871a5894e84bd88bc26a2ff2ac3e13e263904232606e3a826fc1f 190496297 macos-x86_64 abkit-0.2.11-darwin-x64.tar.gz
+file 286581b34b52e89771cb90c83bab05fb363a70c973517529615bb8e4cbae8e4f 173658141 linux-x86_64 abkit-0.2.11-linux-x64.tar.gz
+file f646d88b38c3dbab6f6913b9b585bd9c4b8fec474dffb6ddbcefc779bdba54f8 165570103 linux-arm64 abkit-0.2.11-linux-arm64.tar.gz
+file d52ad740f5f6eeb22a9eb470a0c69ba639dab845b8f79a197991a491c6eecfbe 166213117 linux-musl-x86_64 abkit-0.2.11-linux-musl-x64.tar.gz
+file 80de97085a0f7a838d57ac3547e42fd6717b963e121db9447a7e73c9870efa24 158816587 linux-musl-arm64 abkit-0.2.11-linux-musl-arm64.tar.gz
+file fa14583de07015d8ba98df7c03ccbb192ffed77cfdd329c17f8fd2a8f43f76b8 85490335 windows-x86_64 abkit-0.2.11-windows-x64.zip
+file 6617078433404b36a5c8486e440c339758d752ce1223eacf902f312c86dfd7cb 79445767 windows-arm64 abkit-0.2.11-windows-arm64.zip

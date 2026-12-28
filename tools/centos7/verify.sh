@@ -3,12 +3,17 @@
 # The launcher and ELF search contract below is the CentOS 7 bundle's, not ldd's.
 set -euo pipefail
 export LC_ALL=C
+unset CDPATH TAR_OPTIONS GZIP
 
 fail() { printf 'verify.sh: %s\n' "$*" >&2; exit 1; }
 [[ $# == 1 && $1 == /* && ${CENTOS7_CACHE-} == /* ]] ||
     fail 'usage: CENTOS7_CACHE=/absolute/cache bash tools/centos7/verify.sh /absolute/staging-root'
+base=$(dirname -- "$(realpath -e -- "$0")")
 stage=$(realpath -e -- "$1")
 sysroot=$(realpath -e -- "$CENTOS7_CACHE/sysroot")
+browser=$stage/browser
+engine=$browser/engine
+runtime=$browser/runtime
 [[ $stage != / && $sysroot != / && $stage != "$sysroot" && $stage != "$sysroot/"* && $sysroot != "$stage/"* ]] ||
     fail 'staging and sysroot must be separate trees'
 [[ $stage != *:* ]] || fail 'bundle path cannot contain a colon'
@@ -20,7 +25,7 @@ locale=$stage/share/X11/locale
 digest=$(cd -- "$locale" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
 [[ ${digest%% *} == 4f101530c3b3616191e6e7b9d48fabd6f0387dc5f845eaf3272de165c616d947 ]] ||
     fail 'bundled X11 locale data does not match the pinned payload'
-for script in run.csh run-fast.csh run-safe.csh diagnose.csh bin/launch.sh bin/with-xdg-runtime.sh; do
+for script in run.csh run-fast.csh run-safe.csh diagnose.csh bin/launch.sh bin/with-xdg-runtime.sh browser/ABHost; do
     [[ -f $stage/$script && -x $stage/$script && ! -L $stage/$script ]] ||
         fail "missing executable bundle script: $script"
 done
@@ -51,15 +56,23 @@ within() {
 find "$stage" -type l -print0 > "$work/links"
 while IFS= read -r -d '' path; do
     target=$(readlink -- "$path")
-    rel=${path#"$stage/"}
+    link_root=$stage
+    case $path in
+        "$engine/"*) link_root=$engine ;;
+        "$runtime/"*) link_root=$runtime ;;
+        "$browser/"*) link_root=$browser ;;
+    esac
+    rel=${path#"$link_root/"}
     parent=.
     [[ $rel != */* ]] || parent=${rel%/*}
-    [[ $target != /* ]] && within "$parent/$target" || fail "non-relocatable symlink: $rel -> $target"
-    resolved=$(realpath -e -- "$path") || fail "broken symlink: $rel"
-    [[ $resolved == "$stage" || $resolved == "$stage/"* ]] || fail "escaping symlink: $rel -> $resolved"
+    [[ $target != /* ]] && within "$parent/$target" || fail "non-relocatable symlink: $path -> $target"
+    resolved=$(realpath -e -- "$path") || fail "broken symlink: $path"
+    [[ $resolved == "$link_root" || $resolved == "$link_root/"* ]] || fail "escaping symlink: $path -> $resolved"
+    [[ $link_root != "$stage" || ( $resolved != "$browser" && $resolved != "$browser/"* ) ]] ||
+        fail "non-browser symlink enters private musl tree: $path"
 done < "$work/links"
 
-for dir in bin lib icd layers; do
+for dir in bin lib icd layers browser browser/engine browser/runtime browser/runtime/lib browser/runtime/bin; do
     [[ -d $stage/$dir && ! -L $stage/$dir ]] || fail "missing bundle directory: $dir"
 done
 [[ -z $(find "$stage/layers" -mindepth 1 -print -quit) ]] || fail 'Vulkan layer directory is not empty'
@@ -67,6 +80,8 @@ for line in \
     'unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT' \
     'unset VK_ADD_DRIVER_FILES VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE' \
     'export STENCIL_DISPLAY_SERVER=x11 STENCIL_GPU_API=vulkan STENCIL_GPU=cpu' \
+    'export STENCIL_WEBKIT=agent STENCIL_WEBKIT_REQUIRE_AGENT=1' \
+    'export STENCIL_WEBKIT_DIR="$root/browser"' \
     'export VK_DRIVER_FILES="$root/icd/lvp_icd.json" VK_ICD_FILENAMES="$root/icd/lvp_icd.json"' \
     'export XKB_CONFIG_ROOT="$root/share/X11/xkb" XLOCALEDIR="$root/share/X11/locale"' \
     "export VK_LAYER_PATH=\"\$root/layers\" VK_IMPLICIT_LAYER_PATH=\"\$root/layers\" VK_LOADER_LAYERS_DISABLE='*'"; do
@@ -119,9 +134,15 @@ loader=$(provider "${interpreter##*/}" no)
 add "$entry"
 add "$loader"
 printf 'DSO\t%s\n' "$loader" >> "$work/records"
+musl_files=()
 find "$stage" -type f -print0 > "$work/files"
 while IFS= read -r -d '' path; do
-    [[ $(od -An -N4 -tx1 -- "$path") != ' 7f 45 4c 46' ]] || add "$path"
+    [[ $(od -An -N4 -tx1 -- "$path") == ' 7f 45 4c 46' ]] || continue
+    case $path in
+        "$engine/"*|"$runtime/"*) musl_files+=("$path") ;;
+        "$browser/"*) fail "unexpected ELF in browser root: $path" ;;
+        *) add "$path" ;;
+    esac
 done < "$work/files"
 
 # Known dlopen roots of the tested X11/Vulkan route, not visible in DT_NEEDED.
@@ -138,10 +159,13 @@ elf_rows() {
     awk '
         /^[[:space:]]*(Class:|Data:|Machine:|Type:)/ { sub(/^[[:space:]]+/, ""); print; next }
         /\[Requesting program interpreter: / { sub(/^.*interpreter: /, ""); sub(/]$/, ""); print "INTERP: " $0 }
+        $1 == "DYNAMIC" { print "DYNAMIC:" }
+        $2 == "(FLAGS_1)" && /(^|[[:space:]])PIE([[:space:]]|$)/ { print "PIE:" }
         /\((NEEDED|RPATH|RUNPATH|SONAME)\)/ {
             key=$2; gsub(/[()]/, "", key); sub(/^[^[]*\[/, ""); sub(/]$/, ""); print key ": " $0
         }
-        /\((AUDIT|DEPAUDIT|FILTER|AUXILIARY|RELR)\)/ || /\(FLAGS_1\).*NODEFLIB/ { print "UNSUPPORTED: " $0 }
+        /\((AUDIT|DEPAUDIT|FILTER|AUXILIARY)\)/ || /\(FLAGS_1\).*NODEFLIB/ { print "UNSUPPORTED: " $0 }
+        /\(RELR\)/ { print "RELR: " $0 }
         /^Version definition section/ { section="def"; next }
         /^Version needs section/ { section="need"; next }
         /^Version symbols section/ { section=""; next }
@@ -161,6 +185,12 @@ elf_rows() {
             else if (ndx!="UND" && bind ~ /^(GLOBAL|WEAK|UNIQUE|GNU_UNIQUE)$/ && vis ~ /^(DEFAULT|PROTECTED)$/) print "EXPORT: " symbol
         }
     '
+}
+
+split_elf_row() {
+    key=${1%%:*}
+    value=${1#*:}
+    value=${value#"${value%%[![:space:]]*}"}
 }
 
 search_path() {
@@ -188,12 +218,12 @@ for ((i=0; i<${#queue[@]}; i++)); do
     class= data= machine= kind= interp= soname= rpath= runpath= has_rpath=no has_runpath=no
     needed=()
     while IFS= read -r row; do
-        key=${row%%:*}; value=${row#*:}; value=${value#"${value%%[![:space:]]*}"}
+        split_elf_row "$row"
         case $key in
             Class) class=$value;; Data) data=$value;; Machine) machine=$value;; Type) kind=${value%% *};;
             INTERP) interp=$value;; NEEDED) needed+=("$value");; SONAME) soname=$value;;
             RPATH) rpath=$value; has_rpath=yes;; RUNPATH) runpath=$value; has_runpath=yes;;
-            UNSUPPORTED) fail "$path: $value";;
+            RELR|UNSUPPORTED) fail "$path: $value";;
             DEF|VER|IMPORT|EXPORT) printf '%s\t%s\t%s\n' "$key" "$path" "$value" >> "$work/records";;
         esac
     done < "$work/elf"
@@ -255,4 +285,143 @@ awk -F '\t' '
         exit failed
     }
 ' "$work/records"
-printf '%s\n' 'PASS: offline CentOS 7 ELF dependency, symbol version and relocation checks (not runtime or kernel compatibility).'
+
+# Compare the actual engine tree, including resources and link targets, against
+# the pinned, authenticated input. Do not trust a digest made from staging.
+archive=$(bash "$base/browser.sh" --verify-archive)
+mkdir -- "$work/engine"
+tar -xzf "$archive" --strip-components=1 --no-same-owner --no-same-permissions -C "$work/engine"
+[[ -z $(find "$browser" ! -type d ! -type f ! -type l -print -quit) ]] ||
+    fail 'browser must contain only regular files, directories and symlinks'
+diff -qr --no-dereference -- "$work/engine" "$engine" || fail 'staged browser engine differs from the signed release'
+bash "$base/browser-runtime.sh" --verify-stage "$stage"
+
+# Model the private musl namespace separately. The wrapper gives bwrap its
+# private loader and library path; inside the sandbox /lib is private, too.
+musl_interp=/lib/ld-musl-x86_64.so.1
+musl_lib=$runtime/lib
+musl_loader=$(realpath -e -- "$runtime$musl_interp") || fail 'missing private musl loader'
+[[ -f $musl_loader && -x $musl_loader && ${musl_loader%/*} == "$musl_lib" ]] ||
+    fail 'private musl loader must be executable and resolve inside runtime/lib'
+browser_exec=("$engine/ABHost" "$engine/ABWebProcess" "$engine/ABNetworkProcess"
+              "$engine/lib/gstreamer-1.0/gst-plugin-scanner" "$runtime/bin/bwrap")
+busybox=$runtime/bin/busybox
+declare -A musl_type=() musl_interpreter=() musl_dso_soname=()
+: > "$work/musl-edges"
+for path in "${musl_files[@]}"; do
+    [[ $path != *$'\t'* && $path != *$'\n'* ]] || fail "unsupported ELF filename: $path"
+    readelf -WhldV -- "$path" | elf_rows > "$work/elf"
+    class= data= machine= kind= interp= soname= rpath= runpath= has_rpath=no has_runpath=no
+    dynamic=no pie=no
+    needed=()
+    while IFS= read -r row; do
+        split_elf_row "$row"
+        case $key in
+            Class) class=$value ;;
+            Data) data=$value ;;
+            Machine) machine=$value ;;
+            Type) kind=${value%% *} ;;
+            INTERP) interp=$value ;;
+            DYNAMIC) dynamic=yes ;;
+            PIE) pie=yes ;;
+            NEEDED) needed+=("$value") ;;
+            SONAME) soname=$value ;;
+            RPATH) rpath=$value; has_rpath=yes ;;
+            RUNPATH) runpath=$value; has_runpath=yes ;;
+            VER)
+                read -r _ version _ <<< "$value"
+                [[ $version != GLIBC_* ]] || fail "glibc symbol requirement in private musl tree: $path: $value"
+                ;;
+            RELR) ;; # The pinned musl 1.2.5 loader handles packed relative relocations.
+            UNSUPPORTED) fail "$path: $value" ;;
+        esac
+    done < "$work/elf"
+    [[ $class == ELF64 && $data == *'little endian' && $machine == 'Advanced Micro Devices X86-64' ]] ||
+        fail "expected little-endian x86-64 ELF: $path"
+    [[ $kind == DYN || $kind == EXEC ]] || fail "expected executable or shared ELF: $path"
+    [[ -z $interp || $interp == "$musl_interp" ]] || fail "unexpected interpreter: $path: $interp"
+    if glibc "${path##*/}" || glibc "$soname"; then fail "glibc in private musl tree: $path"; fi
+    musl_type[$path]=$kind
+    musl_interpreter[$path]=$interp
+    if [[ $kind == DYN && $dynamic == yes && $pie == no ]]; then
+        musl_dso_soname[$path]=$soname
+    fi
+
+    elf_root=$engine
+    [[ $path != "$runtime/"* ]] || elf_root=$runtime
+    origin=${path%/*}
+    search=()
+    # Inspect both tags if present, even though RUNPATH wins.
+    for tag in RPATH RUNPATH; do
+        if [[ $tag == RPATH ]]; then
+            [[ $has_rpath == yes ]] || continue
+            paths=$rpath
+        else
+            [[ $has_runpath == yes ]] || continue
+            paths=$runpath
+        fi
+        [[ -n $paths && $paths != :* && $paths != *: && $paths != *::* ]] ||
+            fail "empty search component: $path: $paths"
+        IFS=: read -r -a fragments <<< "$paths"
+        search=()
+        for fragment in "${fragments[@]}"; do
+            case $fragment in
+                '$ORIGIN'|'${ORIGIN}') rel=. ;;
+                '$ORIGIN/'*|'${ORIGIN}/'*) rel=${fragment#*/} ;;
+                *) fail "non-relocatable musl search path: $path: $fragment" ;;
+            esac
+            [[ $rel != *'$'* ]] && within "${origin#"$elf_root"}/$rel" ||
+                fail "search path escapes its private tree: $path: $fragment"
+            dir=$(realpath -e -- "$origin/$rel") || fail "missing search directory: $path: $fragment"
+            [[ -d $dir && ( $dir == "$elf_root" || $dir == "$elf_root/"* ) ]] ||
+                fail "search path escapes its private tree: $path: $fragment"
+            search+=("$dir")
+        done
+    done
+    if [[ $elf_root == "$runtime" ]]; then
+        search=("$musl_lib" "${search[@]}")
+    else
+        search+=("$musl_lib")
+    fi
+    for name in "${needed[@]}"; do
+        [[ $name =~ ^[A-Za-z0-9_.+-]+\.so(\.[A-Za-z0-9_.+-]+)?$ ]] && ! glibc "$name" ||
+            fail "unsafe or glibc dependency: $path: $name"
+        # musl resolves its own libc SONAMEs to the already loaded interpreter.
+        case $name in
+            libc.so|libc.musl-x86_64.so.1|ld-musl-x86_64.so.1) dep=$musl_loader ;;
+            *)
+                dep=
+                for dir in "${search[@]}"; do
+                    [[ -e $dir/$name ]] || continue
+                    dep=$(realpath -e -- "$dir/$name")
+                    [[ -f $dep && ${dep%/*} == "$dir" ]] ||
+                        fail "musl dependency does not resolve in its selected directory: $path: $name"
+                    break
+                done
+                [[ -n $dep ]] || fail "missing private musl dependency: $path: $name"
+                ;;
+        esac
+        printf '%s\t%s\t%s\n' "$path" "$name" "$dep" >> "$work/musl-edges"
+    done
+done
+[[ ${musl_dso_soname[$musl_loader]+yes} == yes && -z ${musl_interpreter[$musl_loader]} ]] ||
+    fail 'invalid private musl loader ELF'
+for path in "${browser_exec[@]}"; do
+    [[ -f $path && -x $path && ! -L $path && ${musl_interpreter[$path]-} == "$musl_interp" ]] ||
+        fail "missing private musl executable or wrong interpreter: $path"
+done
+[[ -n ${musl_type[$busybox]-} && -x $busybox && ! -L $busybox ]] ||
+    fail 'missing private BusyBox executable'
+for path in "$runtime/bin/sh" "$runtime/bin/true"; do
+    [[ -L $path && $(realpath -e -- "$path") == "$busybox" ]] ||
+        fail "sandbox probe entry must resolve to private BusyBox: $path"
+done
+while IFS=$'\t' read -r path name dep; do
+    [[ ${musl_dso_soname[$dep]+yes} == yes ]] ||
+        fail "musl dependency is not a shared ELF: $path: $name -> $dep"
+    # A DSO can also have an interpreter. In that case require a matching
+    # SONAME so an older PIE without DF_1_PIE is not taken for a library.
+    [[ -z ${musl_interpreter[$dep]} || ${musl_dso_soname[$dep]} == "$name" ]] ||
+        fail "interpreted musl dependency has no matching SONAME: $path: $name -> $dep"
+done < "$work/musl-edges"
+printf '%s\n' 'PASS: offline CentOS 7 glibc 2.17 and private musl ELF dependencies, relocation and browser integrity (not runtime or kernel compatibility).'
