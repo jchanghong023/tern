@@ -227,18 +227,26 @@ use super::*;
 /// (`crate::files::wire::Request::Moved`, [`MOVED_LEVEL`]).
 /// 103: a live screen carries the chunked message its program is in the
 /// middle of ([`SURFACE_CHUNKS_LEVEL`]).
-/// 104: Files opens no longer produce Git status events
-/// ([`FILES_BROWSE_LEVEL`]).
+/// 104: ambiguous: upstream added GitHub lookup, this fork dropped Files
+/// Git status events. Neither operation is safe to assume at this level.
+/// 105: both status-free Files browsing ([`FILES_BROWSE_LEVEL`]) and
+/// repository lookup (`daemon::git::GitRequest::GitHub`, [`GITHUB_REPO_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior. Peers of different levels still serve each other
 /// (see `proto/daemon.proto`); individual operations may require a newer peer.
-pub const VERSION: u32 = 104;
+pub const VERSION: u32 = 105;
 
-/// The first level whose Files browser neither waits for nor runs Git status.
+/// The first unambiguous level with status-free Files browsing.
 /// Root discovery is unchanged, but opening a tree requires both peers to
 /// support browsing without a status stream.
-pub const FILES_BROWSE_LEVEL: u32 = 104;
+pub const FILES_BROWSE_LEVEL: u32 = 105;
+
+/// The first level guaranteed to name the github.com repository of a
+/// directory's checkout (`daemon::git::GitRequest::GitHub`).
+///
+/// An older one drops the ask unanswered, so windows send it none.
+pub const GITHUB_REPO_LEVEL: u32 = 105;
 
 /// The first level whose daemons send a live screen with the chunked surface
 /// message it half received.

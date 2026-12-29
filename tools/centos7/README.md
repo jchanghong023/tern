@@ -1,4 +1,6 @@
-# Tern offline bundle for CentOS x86_64
+# Tern · CentOS 7.9 x86_64 专用定制版
+
+This fork targets **CentOS 7.9 x86_64 only**. Ubuntu is the build host, not the deployment target. The upstream installers do not include this fork's offline bundle or its adaptations for older X11 servers.
 
 ## Build on Ubuntu
 
@@ -18,10 +20,10 @@ The recipe writes `dist/tern-<version>-centos7-x86_64.tar.gz` and its `.tar.gz.s
 
 ## Run offline from csh or tcsh
 
-CentOS 7.9 x86_64 is the minimum baseline. The same archive is expected to work on CentOS Linux 8 x86_64, but that has not been verified. Both require an ordinary account with a working X11 `DISPLAY` and the host's `tcsh` package (`/bin/csh` and `/bin/tcsh`) already available. Running the archive requires no root, SSH, network downloads or system installation. Copy both files to the same directory and substitute the version from your archive:
+On CentOS 7.9 x86_64, use an ordinary account with a working X11 `DISPLAY` and the host's `tcsh` package (`/bin/csh` and `/bin/tcsh`) already available. Running the archive requires no root, SSH, network downloads or system installation. Copy both files to the same directory and substitute the version from your archive:
 
 ```csh
-set bundle = tern-1.0.6-centos7-x86_64
+set bundle = tern-1.0.7-centos7-x86_64
 sha256sum -c "${bundle}.tar.gz.sha256" && \
     tar -xzf "${bundle}.tar.gz" && \
     ./${bundle}/run.csh

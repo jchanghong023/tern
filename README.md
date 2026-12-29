@@ -1,3 +1,9 @@
+# Tern · CentOS 7.9 x86_64 专用定制版
+
+本仓库仅面向 **CentOS 7.9 x86_64**，针对旧版 X11 和离线部署做了适配。请按[定制版构建与运行指南](tools/centos7/README.md)打包，解压后运行 `./run.csh`。定制版不自动更新。
+
+下方保留的是[上游 Tern](https://github.com/stencil-hq/tern) 的介绍。官方下载和安装脚本提供的是通用版，不含本仓库的定制内容；上游支持的平台不代表本仓库的支持范围。
+
 <p align="center">
   <img src="https://stencil.so/og/tern.jpg" alt="Tern: a neoterminal for the Electron-weary. A Tern window shows omp drawing a Mermaid diagram, a diff, typeset math and a web page.">
 </p>
@@ -25,7 +31,7 @@ A neoterminal for the Electron-weary. Tern is a multiplexing terminal on Stencil
 
 **7** platforms · **13** built-in blocks · **73** command lenses · **5** GPU backends · **4** SDKs · **43** languages.
 
-## Install
+## Install upstream Tern (not the CentOS 7.9 edition)
 
 **macOS · Linux**
 
