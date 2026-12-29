@@ -113,18 +113,22 @@ while IFS= read -r -d '' compose; do
     record "$compose" "$locale_rpm:usr/share/X11/locale/${compose#"$locale/"}" "$locale_rpm (relocated Compose include)"
 done < "$work/compose-includes"
 
-# Tern embeds its UI fonts. Its portable system-font scanner also looks at
-# XDG_DATA_DIRS, so ship the same architecture-independent base fallback.
-font=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
-install -Dm 0644 -- "$font" "$stage/share/fonts/DejaVuSans.ttf"
-record "$stage/share/fonts/DejaVuSans.ttf" "$font" 'fonts-dejavu-core (provenance/noarch-data.tsv)'
-notice=/usr/share/doc/fonts-dejavu-core/copyright
-install -Dm 0644 -- "$notice" "$stage/licenses/fonts-dejavu-core/copyright"
-record "$stage/licenses/fonts-dejavu-core/copyright" "$notice" 'fonts-dejavu-core (provenance/noarch-data.tsv)'
+# Keep the collection intact: the portable scanner selects the SC face by
+# family, not the first (Japanese) face. launch.sh adds share to XDG_DATA_DIRS.
+stage_font() {
+    local package=$1 font=$2 notice=/usr/share/doc/$1/copyright
+    local origin="$package (provenance/noarch-data.tsv)"
+    install -Dm 0644 -- "$font" "$stage/share/fonts/${font##*/}"
+    record "$stage/share/fonts/${font##*/}" "$font" "$origin"
+    install -Dm 0644 -- "$notice" "$stage/licenses/$package/copyright"
+    record "$stage/licenses/$package/copyright" "$notice" "$origin"
+}
+stage_font fonts-dejavu-core /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+stage_font fonts-noto-cjk /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
 {
     printf 'binary_package\tversion\tarchitecture\tsource_package\tsource_version\n'
     dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}\n' \
-        fonts-dejavu-core
+        fonts-dejavu-core fonts-noto-cjk
 } > "$stage/provenance/noarch-data.tsv"
 
 host_glibc() {

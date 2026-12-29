@@ -73,7 +73,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use stencil_os::fd::MAX_FDS;
+use stencil_os::{fd::MAX_FDS, path::with_socket_path};
 
 use super::{
 	Daemon,
@@ -627,7 +627,7 @@ fn rendezvous(socket: &Path) -> PathBuf {
 /// socket file left there (a daemon that died handing itself on) goes.
 fn listen(path: &Path) -> io::Result<UnixListener> {
 	let _ = std::fs::remove_file(path);
-	let listener = UnixListener::bind(path)?;
+	let listener = with_socket_path(path, |path| UnixListener::bind(path))?;
 	std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
 	listener.set_nonblocking(true)?;
 	Ok(listener)
@@ -777,7 +777,7 @@ fn offer(stream: &UnixStream, packed: &mut Packed) -> io::Result<()> {
 /// Programs this process starts get the open-file limit the daemon before
 /// found ([`Handoff::open_files`]), as after an upgrade in place.
 pub(super) fn receive(socket: &Path) -> Option<Handoff> {
-	let stream = match UnixStream::connect(rendezvous(socket)) {
+	let stream = match with_socket_path(&rendezvous(socket), |path| UnixStream::connect(path)) {
 		Ok(stream) => stream,
 		// Nothing there, a socket file left by a daemon that died handing
 		// itself on, or a path too long for a socket (none could listen).
@@ -796,7 +796,8 @@ pub(super) fn receive(socket: &Path) -> Option<Handoff> {
 			return None;
 		},
 	};
-	let handoff = take(&stream)
+	let owner = crate::daemon::state::persistent_lock_in(socket, stencil_os::user::Env::current());
+	let handoff = take(&stream, owner.as_deref())
 		.inspect_err(|error| {
 			tracing::error!(error = %error, "cannot take over from the daemon handing itself on");
 		})
@@ -810,7 +811,7 @@ pub(super) fn receive(socket: &Path) -> Option<Handoff> {
 /// [`TAKEN`] and waits for [`GO`]: the handoff, each descriptor field
 /// naming a descriptor this process owns from then on. The descriptors
 /// close again when anything fails first.
-fn take(stream: &UnixStream) -> io::Result<Handoff> {
+fn take(stream: &UnixStream, owner: Option<&Path>) -> io::Result<Handoff> {
 	if !stencil_os::user::peer_uid(stream).is_ok_and(|peer| peer == stencil_os::user::uid()) {
 		return Err(io::Error::new(
 			io::ErrorKind::PermissionDenied,
@@ -845,6 +846,16 @@ fn take(stream: &UnixStream) -> io::Result<Handoff> {
 	(&*stream).read_exact(&mut payload)?;
 	let mut handoff = Handoff::decode(&payload)
 		.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+	// Refuse before TAKEN: the old daemon can still keep its programs.
+	if let Some(path) = owner {
+		let slot = usize::try_from(handoff.lock)
+			.ok()
+			.and_then(|at| fds.get_mut(at))
+			.ok_or_else(malformed)?;
+		let lock = std::fs::File::from(slot.take().ok_or_else(malformed)?);
+		crate::daemon::transport::check_owner(&lock, path)?;
+		*slot = Some(lock.into());
+	}
 	let mut taken = Vec::with_capacity(fds.len());
 	for field in handoff.descriptors_mut() {
 		let fd = usize::try_from(*field)
@@ -981,7 +992,7 @@ mod tests {
 				(&old).write_all(&[GO]).expect("go");
 			})
 			.expect("spawn");
-		let mut taken = take(&new).expect("takes over");
+		let mut taken = take(&new, None).expect("takes over");
 		old.join().expect("the old side");
 		let received: Vec<RawFd> = taken.descriptors().collect();
 		let before: Vec<RawFd> = sent.descriptors().collect();
@@ -1044,6 +1055,25 @@ mod tests {
 		assert_eq!(unsafe { guarded_close_np(guarded, &raw const guard) }, 0);
 	}
 
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn centos7_successor_refuses_another_state_lock_before_taken() {
+		let expected = tempfile::NamedTempFile::new().expect("owner");
+		let wrong = tempfile::tempfile().expect("different owner");
+		wrong.try_lock().expect("lock");
+		let (old, new) = UnixStream::pair().expect("socket pair");
+		let fd = wrong.as_raw_fd();
+		let old = Builder::new("test-old-daemon", Qos::User)
+			.spawn(move || {
+				let mut packed = Packed { handoff: handoff(fd, fd, fd, fd), children: Vec::new() };
+				assert!(offer(&old, &mut packed).is_err(), "must not acknowledge");
+			})
+			.expect("spawn");
+		assert!(take(&new, Some(expected.path())).is_err());
+		drop(new);
+		old.join().expect("the old side");
+	}
+
 	/// An old daemon that never says go (it failed, or left) leaves the
 	/// successor without the socket, which the old daemon keeps serving.
 	#[test]
@@ -1057,7 +1087,7 @@ mod tests {
 				offer(&old, &mut packed).expect("taken");
 			})
 			.expect("spawn");
-		assert!(take(&new).is_err(), "the connection closed before go");
+		assert!(take(&new, None).is_err(), "the connection closed before go");
 		old.join().expect("the old side");
 	}
 

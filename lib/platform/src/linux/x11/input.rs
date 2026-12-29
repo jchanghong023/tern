@@ -525,7 +525,7 @@ pub fn handle(x: &Conn, shared: &Rc<Shared>, event: Event, core_repeat: bool) {
 			if down {
 				restore_focus(shared, &win, e.event);
 			}
-			if x.ime.filter_key(x, &e, down, repeat) {
+			if x.ime.filter_key(x, shared, &e, down, repeat) {
 				return;
 			}
 			win.key(e.detail.saturating_sub(8), down, repeat);
@@ -820,7 +820,7 @@ fn core_key(x: &Conn, shared: &Shared, e: &xproto::KeyPressEvent, repeat: bool) 
 	if down {
 		restore_focus(shared, &win, e.event);
 	}
-	if !x.ime.filter_core_key(x, e, down, repeat) {
+	if !x.ime.filter_core_key(x, shared, e, repeat) {
 		dispatch_core_key(shared, &win, e.detail, e.state.into(), down, repeat);
 	}
 }
@@ -886,9 +886,10 @@ fn restore_focus(shared: &Shared, win: &Win, window: Window) {
 
 /// Keyboard focus came to (`focused`) or left `window`; the focus moving
 /// between its own subwindows (`detail` inferior) or following the pointer
-/// within it does not count.
+/// within it does not count. In pointer-root sessions on old X servers
+/// a pointer FocusOut may be the only notice before a late XIM commit.
 fn focus(shared: &Shared, window: Window, detail: NotifyDetail, focused: bool) {
-	if matches!(detail, NotifyDetail::INFERIOR | NotifyDetail::POINTER) {
+	if detail == NotifyDetail::INFERIOR || detail == NotifyDetail::POINTER && !CENTOS7_CORE {
 		return;
 	}
 	let Some(win) = Conn::window_of(shared, window) else {

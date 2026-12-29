@@ -45,6 +45,124 @@ use crate::{
 	themes::Variant,
 };
 
+#[cfg(target_os = "linux")]
+fn centos_launcher() -> bool {
+	std::env::var_os("TERN_CENTOS7_ROOT").is_some() && std::env::var_os("OMP_CONFIG_ROOT").is_some()
+}
+
+/// Undo the CentOS launcher before applying a window's authoritative desktop
+/// snapshot, explicit pane overrides and shell integration.
+#[cfg(target_os = "linux")]
+pub(crate) fn pane_environment(
+	base: Option<std::borrow::Cow<'static, [(String, String)]>>,
+) -> Option<std::borrow::Cow<'static, [(String, String)]>> {
+	let mut base = base?;
+	if centos_launcher() {
+		restore_pane_environment(base.to_mut(), |key| std::env::var(key).ok());
+	}
+	Some(base)
+}
+
+// Only these desktop keys are saved by tools/centos7/launch.sh. Never
+// interpret arbitrary ORIG_ names, even under allowlisted KDE_/XDG_ prefixes.
+#[cfg(target_os = "linux")]
+const SAVED_DESKTOP: [&str; 4] = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"];
+
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop_session() -> std::collections::BTreeMap<String, String> {
+	if !centos_launcher() {
+		return stencil_login::env::desktop_session();
+	}
+	let originals = SAVED_DESKTOP.into_iter().filter_map(|key| {
+		let value = std::env::var(format!("TERN_CENTOS7_ORIG_{key}")).ok()?;
+		Some((key.to_owned(), value))
+	});
+	let unchanged = std::env::vars_os().filter_map(|(key, value)| {
+		let key = key.into_string().ok()?;
+		if SAVED_DESKTOP.contains(&key.as_str()) {
+			return None;
+		}
+		Some((key, value.into_string().ok()?))
+	});
+	stencil_login::env::filter_desktop_session(originals.chain(unchanged))
+}
+
+#[cfg(target_os = "linux")]
+fn restore_pane_environment(
+	vars: &mut Vec<(String, String)>,
+	get: impl Fn(&str) -> Option<String>,
+) {
+	// Keep in sync with tools/centos7/launch.sh. The daemon socket is
+	// deliberately not restored: tern commands use this pane's socket.
+	const RESTORE: &[&str] = &[
+		"WAYLAND_SOCKET",
+		"WSLG_RUNTIME_DIR",
+		"WSLG_SYSTEM_DISTRO",
+		"LD_LIBRARY_PATH",
+		"LD_PRELOAD",
+		"LD_AUDIT",
+		"PULSE_SERVER",
+		"VK_ADD_DRIVER_FILES",
+		"VK_LOADER_DRIVERS_SELECT",
+		"VK_LOADER_DRIVERS_DISABLE",
+		"VK_ADD_LAYER_PATH",
+		"VK_INSTANCE_LAYERS",
+		"VK_LOADER_LAYERS_ENABLE",
+		"VK_LOADER_LAYERS_ALLOW",
+		"MESA_LOADER_DRIVER_OVERRIDE",
+		"GALLIUM_DRIVER",
+		"STENCIL_DISPLAY_SERVER",
+		"STENCIL_GPU_API",
+		"STENCIL_GPU",
+		"VK_DRIVER_FILES",
+		"VK_ICD_FILENAMES",
+		"VK_LAYER_PATH",
+		"VK_IMPLICIT_LAYER_PATH",
+		"VK_LOADER_LAYERS_DISABLE",
+		"XKB_CONFIG_ROOT",
+		"XLOCALEDIR",
+		"XDG_DATA_DIRS",
+		"SHELL",
+		"STENCIL_WEBKIT",
+		"STENCIL_WEBKIT_REQUIRE_AGENT",
+		"STENCIL_WEBKIT_DIR",
+		"TERN_CONFIG_DIR",
+		"XDG_CONFIG_HOME",
+		"XDG_STATE_HOME",
+		"XDG_DATA_HOME",
+		"XDG_CACHE_HOME",
+		"TMPDIR",
+		"STENCIL_LOG_DIR",
+		"TERN_LOG_DIR",
+		"STENCIL_ERROR_LOG_DIR",
+		"TERN_ERROR_LOG_DIR",
+		"STENCIL_WEBKIT_DATA_DIR",
+	];
+	vars.retain(|(key, _)| {
+		!key.starts_with("TERN_CENTOS7_")
+			&& !matches!(key.as_str(), "TERN_DAEMON_SOCKET" | "TERN_DETACHED")
+			&& !SAVED_DESKTOP.contains(&key.as_str())
+			&& !RESTORE.contains(&key.as_str())
+	});
+	let mut backup = String::from("TERN_CENTOS7_ORIG_");
+	let prefix = backup.len();
+	for &key in RESTORE.iter().chain(&SAVED_DESKTOP) {
+		backup.truncate(prefix);
+		backup.push_str(key);
+		if let Some(value) = get(&backup) {
+			vars.push((key.to_owned(), value));
+		}
+	}
+	// Login filtering can replace HOME with the passwd entry and drop omp's
+	// variables. The launcher leaves all three untouched.
+	for key in ["HOME", "OMP_CONFIG_ROOT", "OMP_OFFLINE"] {
+		if let Some(value) = get(key) {
+			vars.retain(|(name, _)| name != key);
+			vars.push((key.to_owned(), value));
+		}
+	}
+}
+
 /// The shell every pane runs by default, started with its [`login_args`]:
 /// the user's login shell ([`stencil_login::env::shell`], resolved once).
 #[cfg(unix)]
@@ -500,6 +618,53 @@ pub fn config(theme: Theme, scrollback_lines: usize, lenses: Arc<dyn Lenses>) ->
 mod tests {
 	use super::*;
 	use crate::themes;
+
+	#[test]
+	#[cfg(target_os = "linux")]
+	fn centos_panes_restore_user_values_without_importing_arbitrary_backups() {
+		let mut vars = [
+			("HOME", "/passwd"),
+			("PATH", "/tern/bin:/bin"),
+			("XDG_RUNTIME_DIR", "/desktop/snapshot"),
+			("TMPDIR", "/bundle/tmp"),
+			("VK_DRIVER_FILES", "/bundle/icd"),
+			("TERN_DAEMON_SOCKET", "/other"),
+			("TERN_CENTOS7_RUNTIME", "/runtime"),
+			("TERN_CENTOS7_ORIG_PATH", "/injected"),
+		]
+		.into_iter()
+		.map(|(key, value)| (key.to_owned(), value.to_owned()))
+		.collect();
+		restore_pane_environment(&mut vars, |key| {
+			let value = match key {
+				"HOME" => "/real home",
+				"OMP_CONFIG_ROOT" => "/company",
+				"OMP_OFFLINE" => "1",
+				"TERN_CENTOS7_ORIG_TMPDIR" => "",
+				"TERN_CENTOS7_ORIG_LD_LIBRARY_PATH" => "/user/lib",
+				"TERN_CENTOS7_ORIG_PATH" => "/injected",
+				"TERN_CENTOS7_ORIG_XDG_RUNTIME_DIR" => "/user/run",
+				_ => return None,
+			};
+			Some(value.to_owned())
+		});
+		let value = |key: &str| {
+			vars
+				.iter()
+				.find(|(name, _)| name == key)
+				.map(|(_, v)| v.as_str())
+		};
+		assert_eq!(value("HOME"), Some("/real home"));
+		assert_eq!(value("PATH"), Some("/tern/bin:/bin"));
+		assert_eq!(value("XDG_RUNTIME_DIR"), Some("/user/run"));
+		assert_eq!(value("TMPDIR"), Some(""));
+		assert_eq!(value("LD_LIBRARY_PATH"), Some("/user/lib"));
+		assert_eq!(value("VK_DRIVER_FILES"), None);
+		assert_eq!(value("OMP_CONFIG_ROOT"), Some("/company"));
+		assert_eq!(value("OMP_OFFLINE"), Some("1"));
+		assert_eq!(value("TERN_DAEMON_SOCKET"), None);
+		assert!(!vars.iter().any(|(key, _)| key.starts_with("TERN_CENTOS7_")));
+	}
 
 	#[test]
 	fn programs_see_the_theme_over_the_xterm_cube() {

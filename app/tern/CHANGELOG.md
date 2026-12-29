@@ -21,7 +21,10 @@ versions (`src/changelog.rs`).
 
 - The X11 sidebar shows the current IBus input method, with a reconnect button and a menu to copy diagnostics or restart Tern
 - The CentOS offline bundle includes ABKit 0.2.11 for browser blocks and splits, with smaller page updates on older X11 servers. Websites still need network access. The browser runs without a sandbox; visit only trusted content. ABHost failures do not fall back, and per-page custom proxies are unsupported
-- The CentOS offline bundle offers adaptive, fast and safe launch modes for older X11 servers, with shorter waits at startup and on the first keypress; quit Tern fully before switching modes
+- The CentOS offline bundle's adaptive and fast modes prioritize typing and reuse more of the screen during rapid scrolling; quit Tern fully before switching modes
+- With `OMP_CONFIG_ROOT`, CentOS stores data under `tern/`, shares settings, separates sessions and managed tools by host and caches in shared memory
+- CentOS includes Chinese fallback fonts, checks for a usable UTF-8 locale and keeps typing with IBus when switching fields
+- CentOS prefers Unicode text from Windows clipboards, handles Windows line endings and allows more time for large pastes
 - The CentOS offline bundle's `diagnose.csh` reports CPU, memory, X11 capabilities, keyboard mappings and tcsh compatibility without starting Tern
 - CentOS builds follow older X11 servers' keyboard and mouse settings, including navigation keys, function keys, modifiers and Num Lock
 - F12 reaches terminal programs on CentOS; Ctrl+Shift+F12 opens Tern's developer tools and F12 still inspects browser pages

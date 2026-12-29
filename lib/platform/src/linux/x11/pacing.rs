@@ -42,6 +42,7 @@ pub(super) struct Pacing {
 	last_start:    Cell<f64>,
 	work:          Cell<f64>,
 	typing_until:  Cell<f64>,
+	typing_frames: Cell<u8>,
 }
 
 impl Pacing {
@@ -57,19 +58,25 @@ impl Pacing {
 			last_start: Cell::new(f64::NEG_INFINITY),
 			work: Cell::new(0.0),
 			typing_until: Cell::new(f64::NEG_INFINITY),
+			typing_frames: Cell::new(0),
 		})
 	}
 
 	pub(super) fn typed(&self, now: f64) {
-		// A PTY may echo in a later worker wake instead of the key callback.
+		// Reserve one frame for local feedback and one for a later PTY echo.
+		// Keys coalesced into the same frame don't accumulate credit for a
+		// subsequent flood of output.
+		self.typing_frames.set(2);
 		self.typing_until.set(now + 0.100);
 	}
 
 	pub(super) fn due(&self, now: f64, minimum_period: f64) -> f64 {
 		let work = self.work.get();
 		let last = self.last_start.get();
-		let typing = last + minimum_period.max(work);
-		if now.max(typing) < self.typing_until.get() {
+		// Synchronous work has already finished. A historical cost estimate
+		// should throttle bulk output, not delay a key after a cheap frame.
+		let typing = last + minimum_period;
+		if self.typing_frames.get() > 0 && now.max(typing) < self.typing_until.get() {
 			return typing;
 		}
 		last
@@ -80,6 +87,9 @@ impl Pacing {
 
 	pub(super) fn finished(&self, start: f64, elapsed: f64) {
 		self.last_start.set(start);
+		self
+			.typing_frames
+			.set(self.typing_frames.get().saturating_sub(1));
 		// Back off promptly when a frame is expensive; recover gradually,
 		// without letting a long stall penalize future frames indefinitely.
 		let sample = elapsed.min(0.050);
@@ -104,6 +114,28 @@ mod tests {
 
 		pace.finished(1.100, 0.004);
 		assert_eq!(pace.due(1.101, frame60), 1.100 + frame30);
+	}
+
+	#[test]
+	fn stale_upload_cost_does_not_delay_typing_or_echo() {
+		for mode in [Centos7Mode::Adaptive, Centos7Mode::Fast] {
+			let pace = Pacing::new(mode).unwrap();
+			let cap = 1.0 / 120.0;
+			pace.finished(1.0, 0.050);
+			pace.finished(1.100, 0.002);
+			pace.typed(1.103);
+			pace.typed(1.104);
+			let key = 1.100 + cap;
+			assert_eq!(pace.due(1.104, cap), key);
+			pace.finished(key, 0.002);
+			let echo = key + cap;
+			assert_eq!(pace.due(key + 0.003, cap), echo);
+			pace.finished(echo, 0.002);
+			// A burst following the echo is bulk again, even within 100 ms.
+			assert!(pace.due(echo + 0.003, cap) >= echo + 1.0 / 60.0);
+			pace.typed(echo + 0.004);
+			assert_eq!(pace.due(echo + 0.004, cap), echo + cap);
+		}
 	}
 
 	#[test]

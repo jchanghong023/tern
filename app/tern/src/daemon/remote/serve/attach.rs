@@ -115,21 +115,19 @@ pub(super) async fn own_daemon() -> io::Result<AsyncClientStream> {
 /// When nothing listens there; on Windows also when the pipe's server is
 /// not this user's process.
 async fn connect_daemon(socket: &Path) -> io::Result<AsyncClientStream> {
+	use crate::daemon::transport;
+
 	#[cfg(unix)]
-	{
-		UnixStream::connect(socket).await
+	if !cfg!(target_os = "linux") || socket.as_os_str().len() < 108 {
+		return UnixStream::connect(socket).await;
 	}
-	// The pipe's owner is checked as it opens, which may wait for a busy
-	// pipe: off the event loop.
-	#[cfg(windows)]
-	{
-		use crate::daemon::transport;
-		let socket = socket.to_path_buf();
-		stencil_os::unblock(stencil_thread::Qos::User, move || {
-			transport::connect(&socket).and_then(transport::into_async)
-		})
-		.await?
-	}
+	// Opening a long Linux socket's parent (possibly on NFS) or waiting
+	// for a busy Windows pipe and checking its owner can block.
+	let socket = socket.to_path_buf();
+	stencil_os::unblock(stencil_thread::Qos::User, move || {
+		transport::connect(&socket).and_then(transport::into_async)
+	})
+	.await?
 }
 
 /// The session daemon of the account `authed` acts as, through a real

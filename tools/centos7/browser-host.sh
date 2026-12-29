@@ -33,6 +33,18 @@ child_env=(
     LIBGL_ALWAYS_SOFTWARE=1
     EGL_PLATFORM=surfaceless
 )
+# WebKit's network and web processes and the plugin scanner inherit this
+# environment. Keep the real HOME, but redirect GLib and media storage.
+if [[ -n ${TERN_CENTOS7_ROOT:-} ]]; then
+    umask 077
+    for key in XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME TMPDIR; do
+        [[ ${!key:-} == /* ]] || fail "expected an absolute $key"
+        child_env+=("$key=${!key}")
+    done
+    if [[ -n ${STENCIL_WEBKIT_IPC_DIR:-} ]]; then
+        child_env+=("STENCIL_WEBKIT_IPC_DIR=$STENCIL_WEBKIT_IPC_DIR")
+    fi
+fi
 for key in HOME LANG LC_ALL XDG_RUNTIME_DIR http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY; do
     if [[ -v $key ]]; then child_env+=("$key=${!key}"); fi
 done

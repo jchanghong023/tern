@@ -382,13 +382,21 @@ impl Host {
 		let ipc = if required() {
 			use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
+			let base = if std::env::var_os("TERN_CENTOS7_ROOT").is_some() {
+				std::env::var_os("TMPDIR")
+					.map(PathBuf::from)
+					.filter(|path| path.is_absolute())
+					.ok_or("ABHost requires an absolute TMPDIR")?
+			} else {
+				PathBuf::from("/dev/shm")
+			};
 			let directory = tempfile::Builder::new()
 				.prefix("stencil-abkit.")
 				.rand_bytes(8)
 				.permissions(Permissions::from_mode(0o700))
-				.tempdir_in("/dev/shm")
+				.tempdir_in(&base)
 				.map_err(|e| {
-					format!("Cannot create ABHost's private IPC directory in /dev/shm: {e}")
+					format!("Cannot create ABHost's private IPC directory in {}: {e}", base.display())
 				})?;
 			command.env("STENCIL_WEBKIT_IPC_DIR", directory.path());
 			Some(directory)
@@ -825,11 +833,9 @@ fn give_up(verdict: Verdict, why: &str) {
 	});
 }
 
-/// Where the host keeps its profiles' website data: `WebKitHost` under the
-/// app's state directory, a directory per profile.
+/// Launch and offline deletion must select the same host's profile tree.
 fn data_dir() -> Option<PathBuf> {
-	let env = stencil_os::user::Env::current();
-	Some(env.state_dir(&crate::app_identity().id)?.join("WebKitHost"))
+	Some(super::engine::website_data_root()?.join("WebKitHost"))
 }
 
 /// Removes profile `profile`'s website data on a background thread: how a

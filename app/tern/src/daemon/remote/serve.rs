@@ -671,7 +671,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	#[cfg(unix)]
 	if let Mode::User { .. } = mode
 		&& let Some(socket) = crate::daemon::socket_path()
-		&& let Ok(daemon) = std::os::unix::net::UnixStream::connect(&socket)
+		&& let Ok(daemon) = crate::daemon::transport::connect(&socket)
 	{
 		login::upgrade_outdated(daemon);
 	}

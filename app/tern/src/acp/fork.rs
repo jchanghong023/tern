@@ -333,6 +333,7 @@ mod unix {
 	};
 
 	use serde_json::{Value, json};
+	use stencil_os::path::with_socket_path;
 
 	use super::NO_FORK;
 	use crate::daemon::wire::{frame, read_frame, write_frame};
@@ -347,12 +348,13 @@ mod unix {
 	pub(super) fn fork(socket: &Path, block: u64, token: Option<&str>) -> Result<(), String> {
 		let _span = tracing::debug_span!("acp_fork", block).entered();
 		let deadline = Instant::now() + CONNECT_TIMEOUT;
-		let mut stream = UnixStream::connect(socket).map_err(|error| {
-			stencil_i18n::tr!(
-				"cli.acp_fork.can_t_reach_tern",
-				error = stencil_i18n::Arg::display(&error),
-			)
-		})?;
+		let mut stream =
+			with_socket_path(socket, |path| UnixStream::connect(path)).map_err(|error| {
+				stencil_i18n::tr!(
+					"cli.acp_fork.can_t_reach_tern",
+					error = stencil_i18n::Arg::display(&error),
+				)
+			})?;
 		stream
 			.set_write_timeout(Some(CONNECT_TIMEOUT))
 			.map_err(|error| {

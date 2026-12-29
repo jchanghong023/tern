@@ -31,7 +31,11 @@ const CAP: u64 = 512 << 10;
 
 /// Where [`install`]'s entries go (`None` without a state directory).
 pub fn path() -> Option<PathBuf> {
-	Env::current().state_dir("Tern").map(|dir| dir.join(FILE))
+	std::env::var_os("TERN_ERROR_LOG_DIR")
+		.filter(|dir| !dir.is_empty())
+		.map(PathBuf::from)
+		.or_else(|| Env::current().state_dir("Tern"))
+		.map(|dir| dir.join(FILE))
 }
 
 /// Makes every panic of this process append an entry to [`path`].

@@ -88,13 +88,27 @@ fn remote(identity: &Identity) -> bool {
 	identity.acting().method != Method::Local
 }
 
+/// The script embeds this host's executable path. Keep it off noexec
+/// caches and separate from other machines sharing the same installation.
+#[cfg(all(unix, hosts))]
+fn shim_dir(env: stencil_os::user::Env<'_>) -> Option<PathBuf> {
+	#[cfg(target_os = "linux")]
+	if let Some(root) = env.path("TERN_CENTOS7_ROOT") {
+		let runtime = env.path("TERN_CENTOS7_RUNTIME")?;
+		return Some(root.join("runtime/remote-bin").join(runtime.file_name()?));
+	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = env;
+	Some(super::state::state_dir()?.join("remote-bin"))
+}
+
 /// The folder holding Tern's `pbcopy`, written once a daemon run (the
 /// executable may have moved with an update since the last); `None` when
 /// it can't be.
 #[cfg(all(unix, hosts))]
 fn shims() -> Option<&'static PathBuf> {
 	static DIR: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
-		let dir = super::state::state_dir()?.join("remote-bin");
+		let dir = shim_dir(stencil_os::user::Env::current())?;
 		let exe = std::env::current_exe().ok()?;
 		match write_shim(&dir, "pbcopy", &shim_script(&exe)) {
 			Ok(()) => Some(dir),
@@ -139,6 +153,22 @@ fn write_shim(dir: &Path, name: &str, script: &str) -> io::Result<()> {
 #[cfg(all(test, unix, hosts))]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn centos7_shim_survives_cache_fallback() {
+		for runtime in ["/dev/shm/run/host-a", "/shared/tern/hosts/host-a/volatile/run/host-a"] {
+			let vars = |key: &str| match key {
+				"TERN_CENTOS7_ROOT" => Some("/shared/tern".into()),
+				"TERN_CENTOS7_RUNTIME" => Some(runtime.into()),
+				_ => None,
+			};
+			assert_eq!(
+				shim_dir(stencil_os::user::Env::new(&vars)).unwrap(),
+				Path::new("/shared/tern/runtime/remote-bin/host-a")
+			);
+		}
+	}
 
 	#[test]
 	fn only_panes_a_remote_connection_starts_get_the_remote_pbcopy() {

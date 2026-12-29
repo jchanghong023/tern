@@ -59,7 +59,7 @@ pub(super) fn rescue(socket: &Path) -> bool {
 	// Asked before anything changes: the process every connection reaches.
 	let daemon = transport::connect(socket).and_then(|stream| transport::peer_pid(&stream));
 	// Taking the file is the claim: one client does.
-	if std::fs::remove_file(&handoff).is_err() {
+	if !claim_rescue(socket, &handoff, stencil_os::user::Env::current()) {
 		return false;
 	}
 	tracing::error!(
@@ -80,6 +80,19 @@ pub(super) fn rescue(socket: &Path) -> bool {
 		Err(error) => tracing::warn!(%error, "cannot tell the stuck session daemon's process"),
 	}
 	spawn_daemon(&exe, socket).is_ok()
+}
+
+/// A stale handoff beside shared state could belong to another runtime.
+/// Never unlink its lock: the next writer must wait for the owner to exit.
+fn claim_rescue(socket: &Path, handoff: &Path, env: stencil_os::user::Env<'_>) -> bool {
+	if state::persistent_lock_in(socket, env).is_some() {
+		tracing::error!(
+			path = %socket.display(),
+			"session daemon upgrade stalled; stop the existing daemon before restarting sessions"
+		);
+		return false;
+	}
+	std::fs::remove_file(handoff).is_ok()
 }
 
 /// Whether the handoff written at `handed` to the daemon whose socket was
@@ -114,6 +127,25 @@ fn hang_up(pid: u32, socket: &Path) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn centos7_rescue_cannot_break_a_persistent_claim() {
+		let tmp = tempfile::tempdir().expect("tmp");
+		let handoff = tmp.path().join("daemon.state.handoff");
+		std::fs::write(&handoff, b"pending").expect("handoff");
+		let lookup = |key: &str| match key {
+			"TERN_CENTOS7_ROOT" => Some(tmp.path().as_os_str().to_owned()),
+			"TERN_CENTOS7_RUNTIME" => Some("/dev/shm/tern-1/run/a".into()),
+			_ => None,
+		};
+		let env = stencil_os::user::Env::new(&lookup);
+		let socket = crate::daemon::default_socket_path_in(env).expect("default");
+		assert!(!claim_rescue(&socket, &handoff, env));
+		assert!(handoff.exists());
+		assert!(claim_rescue(&tmp.path().join("custom.sock"), &handoff, env));
+		assert!(!handoff.exists());
+	}
 
 	/// Only a handoff no image took within [`STUCK`], written while the
 	/// socket's daemon ran, makes that daemon stuck: one still being taken,

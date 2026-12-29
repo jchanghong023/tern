@@ -7,6 +7,33 @@ case $root in
     *:*) printf 'The Tern bundle path cannot contain a colon.\n' >&2; exit 1 ;;
 esac
 
+# The terminal restores these before launching the user's shell. Only fixed
+# variable names enter eval; environment values expand in assignment context.
+if [ "${OMP_CONFIG_ROOT+x}" = x ]; then
+    for name in WAYLAND_DISPLAY WAYLAND_SOCKET WSLG_RUNTIME_DIR WSLG_SYSTEM_DISTRO \
+        LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT DISPLAY XAUTHORITY PULSE_SERVER \
+        VK_ADD_DRIVER_FILES VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE \
+        VK_ADD_LAYER_PATH VK_INSTANCE_LAYERS VK_LOADER_LAYERS_ENABLE VK_LOADER_LAYERS_ALLOW \
+        MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER STENCIL_DISPLAY_SERVER STENCIL_GPU_API \
+        STENCIL_GPU VK_DRIVER_FILES VK_ICD_FILENAMES VK_LAYER_PATH VK_IMPLICIT_LAYER_PATH \
+        VK_LOADER_LAYERS_DISABLE XKB_CONFIG_ROOT XLOCALEDIR XDG_DATA_DIRS SHELL \
+        STENCIL_WEBKIT STENCIL_WEBKIT_REQUIRE_AGENT STENCIL_WEBKIT_DIR \
+        TERN_CENTOS7_ROOT TERN_CENTOS7_RUNTIME TERN_DAEMON_SOCKET TERN_DETACHED \
+        TERN_CONFIG_DIR XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_CACHE_HOME \
+        XDG_RUNTIME_DIR TMPDIR STENCIL_LOG_DIR TERN_LOG_DIR STENCIL_ERROR_LOG_DIR \
+        TERN_ERROR_LOG_DIR STENCIL_WEBKIT_DATA_DIR; do
+        backup=TERN_CENTOS7_ORIG_$name
+        if eval "test \"\${$name+x}\" = x"; then
+            eval "$backup=\${$name}"
+            export "$backup"
+        else
+            unset "$backup"
+        fi
+    done
+else
+    unset TERN_CENTOS7_ROOT
+fi
+
 # Preserve the user's X11 display and authority, but never follow a WSLg
 # Unix display or reuse its audio/runtime directories.
 unset WAYLAND_DISPLAY WAYLAND_SOCKET WSLG_RUNTIME_DIR WSLG_SYSTEM_DISTRO
@@ -27,7 +54,7 @@ case ${DISPLAY-} in
         ;;
 esac
 if wslg_path "${XAUTHORITY-}"; then unset XAUTHORITY; fi
-if wslg_path "${XDG_RUNTIME_DIR-}"; then unset XDG_RUNTIME_DIR; fi
+if [ "${OMP_CONFIG_ROOT+x}" != x ] && wslg_path "${XDG_RUNTIME_DIR-}"; then unset XDG_RUNTIME_DIR; fi
 case ${PULSE_SERVER-} in */mnt/wslg/*) unset PULSE_SERVER ;; esac
 
 unset VK_ADD_DRIVER_FILES VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE
@@ -44,9 +71,136 @@ export SHELL=/bin/tcsh
 export STENCIL_WEBKIT=agent STENCIL_WEBKIT_REQUIRE_AGENT=1
 export STENCIL_WEBKIT_DIR="$root/browser"
 
-# A transient XDG_RUNTIME_DIR is per invocation. Give the daemon and later CLI
-# calls a stable socket while still honoring an explicitly isolated instance.
-export TERN_DAEMON_SOCKET="${TERN_DAEMON_SOCKET:-${TERN_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/Tern}/daemon.sock}"
+# Shared homes can span hosts, and cloned machines can share a machine-id.
+# Never claim the old shared daemon.sock or move its snapshots automatically.
+host=$(/usr/bin/uname -n)
+machine=
+if [ -r /etc/machine-id ]; then machine=$(/usr/bin/cat /etc/machine-id); fi
+uid=$(/usr/bin/id -u)
+
+unsafe_storage() {
+    printf 'Unsafe or inaccessible Tern storage directory for OMP_CONFIG_ROOT: %s\n' "$1" >&2
+    exit 1
+}
+
+# Validate each parent before creating children. stat without -L rejects
+# symlinks, including links planted in the sticky shared-memory directory.
+private_dir() {
+    metadata=$(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' -- "$1" 2>/dev/null) || {
+        /usr/bin/mkdir -m 700 -- "$1" 2>/dev/null || :
+        # Check the actual mode, including when a concurrent launcher won.
+        metadata=$(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' -- "$1") || return 1
+    }
+    # A setgid parent passes its group and setgid bit to new directories.
+    case $metadata in
+        "$uid":700:directory|"$uid":2700:directory) ;;
+        *) return 1 ;;
+    esac
+    [ -w "$1" ] && [ -x "$1" ]
+}
+
+if [ "${OMP_CONFIG_ROOT+x}" = x ]; then
+    case $OMP_CONFIG_ROOT in
+        /*) ;;
+        *) unsafe_storage "$OMP_CONFIG_ROOT" ;;
+    esac
+    home= # Empty when HOME is unset; otherwise include the directory boundary.
+    if [ -n "${HOME-}" ]; then
+        home=$(/usr/bin/readlink -mn -- "$HOME" && printf .) || unsafe_storage "$HOME"
+        home=${home%.}
+        home=${home%/}/
+    fi
+    check_persistent_root() {
+        for forbidden in /dev/shm/ "$home"; do
+            [ -n "$forbidden" ] || continue
+            case "$1/" in
+                "$forbidden"*)
+                    printf 'OMP_CONFIG_ROOT must be outside %s: %s\n' "$forbidden" "$1" >&2
+                    exit 1 ;;
+            esac
+        done
+    }
+    check_persistent_root "$OMP_CONFIG_ROOT"
+    case $OMP_CONFIG_ROOT/ in
+        */../*|/tmp/*|/local/*|*'
+'*) unsafe_storage "$OMP_CONFIG_ROOT" ;;
+    esac
+    # Keep trailing newlines in symlink targets visible to the path check.
+    omp=$(/usr/bin/readlink -mn -- "$OMP_CONFIG_ROOT" && printf .) || unsafe_storage "$OMP_CONFIG_ROOT"
+    omp=${omp%.}
+    check_persistent_root "$omp"
+    case $omp in
+        /|/tmp|/tmp/*|/local|/local/*|*'
+'*) unsafe_storage "$omp" ;;
+    esac
+    # Existing OMP directories may be readable by others. Never chmod them.
+    if [ ! -d "$omp" ]; then
+        (umask 077; /usr/bin/mkdir -p -- "$omp") || unsafe_storage "$omp"
+    fi
+    case $(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' -- "$omp") in
+        "$uid":7[0145][0145]:directory|"$uid":27[0145][0145]:directory) ;;
+        *) unsafe_storage "$omp" ;;
+    esac
+    [ -w "$omp" ] && [ -x "$omp" ] || unsafe_storage "$omp"
+    storage=$omp/tern
+    private_dir "$storage" || unsafe_storage "$storage"
+    profile=$storage/config
+    state=$storage/state
+else
+    profile=${TERN_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/tern}
+    state=${TERN_CONFIG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tern}
+fi
+digest=$(printf '%s\0' "$host" "$machine" "$profile" "$state" | /usr/bin/sha256sum)
+key=$(printf '%.24s' "$digest")
+
+prepare_fast() {
+    private_dir "$1" || return 1
+    for kind in run cache tmp logs; do
+        private_dir "$1/$kind" || return 1
+        private_dir "$1/$kind/$key" || return 1
+    done
+    # A full tmpfs can still create empty files. Force a data page allocation.
+    probe=$(/usr/bin/mktemp -- "$1/tmp/$key/.probe.XXXXXXXX" 2>/dev/null) || return 1
+    # Some printf implementations report success even when flushing fails.
+    if ! /usr/bin/printf x 2>/dev/null >"$probe" || [ ! -s "$probe" ]; then
+        /usr/bin/rm -f -- "$probe"
+        return 1
+    fi
+    /usr/bin/rm -f -- "$probe"
+}
+
+if [ "${OMP_CONFIG_ROOT+x}" = x ]; then
+    for dir in config state data hosts "hosts/$key" browser "browser/$key" logs "logs/$key"; do
+        private_dir "$storage/$dir" || unsafe_storage "$storage/$dir"
+    done
+    fast=/dev/shm/tern-$uid
+    if [ "$(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' /dev/shm 2>/dev/null)" != '0:1777:directory' ] ||
+       ! prepare_fast "$fast"; then
+        fast=$storage/hosts/$key/volatile
+        prepare_fast "$fast" || unsafe_storage "$fast"
+    fi
+    runtime=$fast/run/$key
+    unset TERN_DAEMON_SOCKET
+    export TERN_CENTOS7_ROOT="$storage" TERN_CONFIG_DIR="$profile"
+    export XDG_CONFIG_HOME="$profile" XDG_STATE_HOME="$state" XDG_DATA_HOME="$storage/data"
+    export XDG_CACHE_HOME="$fast/cache/$key" XDG_RUNTIME_DIR="$runtime" TMPDIR="$fast/tmp/$key"
+    export STENCIL_LOG_DIR="$fast/logs/$key" TERN_LOG_DIR="$fast/logs/$key"
+    export STENCIL_ERROR_LOG_DIR="$storage/logs/$key" TERN_ERROR_LOG_DIR="$storage/logs/$key"
+    export STENCIL_WEBKIT_DATA_DIR="$storage/browser/$key"
+else
+    runtime=/dev/shm/tern-$uid-$key
+    # /dev/shm is local and sticky. Never follow, repair or remove a directory
+    # planted by somebody else. Concurrent launches may race to create it.
+    if ! /usr/bin/mkdir -m 700 -- "$runtime" 2>/dev/null && ! [ -d "$runtime" ]; then
+        printf 'Cannot create Tern runtime directory: %s\n' "$runtime" >&2
+        exit 1
+    fi
+    if [ -L "$runtime" ] || [ "$(/usr/bin/stat -c '%u:%a' -- "$runtime")" != "$uid:700" ]; then
+        printf 'Unsafe Tern runtime directory: %s\n' "$runtime" >&2
+        exit 1
+    fi
+fi
+export TERN_CENTOS7_RUNTIME="$runtime"
 
 # main.rs consumes its own detach marker before opening a window. Tern has no
 # --foreground flag; suppress its automatic detach so the runtime wrapper

@@ -85,9 +85,34 @@ for line in \
     'export STENCIL_WEBKIT_DIR="$root/browser"' \
     'export VK_DRIVER_FILES="$root/icd/lvp_icd.json" VK_ICD_FILENAMES="$root/icd/lvp_icd.json"' \
     'export XKB_CONFIG_ROOT="$root/share/X11/xkb" XLOCALEDIR="$root/share/X11/locale"' \
+    'export XDG_DATA_DIRS="$root/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"' \
     "export VK_LAYER_PATH=\"\$root/layers\" VK_IMPLICIT_LAYER_PATH=\"\$root/layers\" VK_LOADER_LAYERS_DISABLE='*'"; do
     grep -Fxq -- "$line" "$stage/bin/launch.sh" || fail "launcher isolation contract missing: $line"
 done
+# Check the staged bytes against dpkg's package metadata, independently of
+# the SHA-256 inventory generated from staging. No host font lookup is needed.
+verify_font() {
+    local package=$1 font=$2 metadata checksums input output expected digest
+    metadata=$(dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}' "$package")
+    grep -Fxq -- "$metadata" "$stage/provenance/noarch-data.tsv" ||
+        fail "missing or incorrect package provenance: $package"
+    checksums=$(dpkg-query --control-show "$package" md5sums)
+    for input in "$font" "/usr/share/doc/$package/copyright"; do
+        output=share/fonts/${font##*/}
+        if [[ $input != "$font" ]]; then output=licenses/$package/copyright; fi
+        [[ -s $stage/$output && -f $stage/$output && ! -L $stage/$output ]] ||
+            fail "missing regular font payload: $output"
+        expected=$(awk -v path="${input#/}" '$2 == path {print $1}' <<< "$checksums")
+        digest=$(md5sum < "$stage/$output")
+        [[ ${digest%% *} == "$expected" ]] || fail "$output differs from $package"
+        digest=$(sha256sum < "$stage/$output")
+        grep -Fxq -- "$output"$'\t'"$input"$'\t'"${digest%% *}"$'\t'"$package (provenance/noarch-data.tsv)" "$stage/SOURCES.tsv" ||
+            fail "incorrect source or SHA-256 for $output"
+    done
+}
+verify_font fonts-dejavu-core /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+verify_font fonts-noto-cjk /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+
 jq -e '.ICD.library_path == "../lib/libvulkan_lvp.so"' "$stage/icd/lvp_icd.json" >/dev/null ||
     fail 'ICD must name the staged Lavapipe library relative to its manifest'
 

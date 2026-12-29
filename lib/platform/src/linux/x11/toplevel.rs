@@ -701,6 +701,7 @@ impl Toplevel {
 					if !mods.primary && !mods.secondary && !matches!(key, Key::Other(_) | Key::F(_))))
 		{
 			pacing.typed(now());
+			self.x.typed.set(true);
 		}
 	}
 

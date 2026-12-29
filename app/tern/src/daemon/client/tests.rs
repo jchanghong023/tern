@@ -2764,7 +2764,49 @@ fn handshake_marks_native_only_when_opted_in_and_gates_session_env_on_level() {
 	let (hello_new, follow_new) = run(ClientKind::Window, true, wire::SESSION_ENV_LEVEL, local);
 	assert!(matches!(hello_new, Request::Hello { native: true, .. }), "{hello_new:?}");
 	#[cfg(target_os = "linux")]
-	assert_eq!(follow_new, [Request::SessionEnv(stencil_login::env::desktop_session())]);
+	{
+		if std::env::var_os("TERN_TEST_CENTOS_HANDSHAKE").is_some() {
+			let expected = std::collections::BTreeMap::from([
+				(String::from("DISPLAY"), String::from("exceed:22")),
+				(String::from("XDG_RUNTIME_DIR"), String::from("/window/run")),
+				(String::from("XDG_SESSION_TYPE"), String::from("x11")),
+			]);
+			assert_eq!(follow_new, [Request::SessionEnv(expected)]);
+			return;
+		}
+		assert_eq!(follow_new, [Request::SessionEnv(crate::profile::desktop_session())]);
+		let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+		for (key, _) in std::env::vars_os() {
+			if key
+				.to_str()
+				.is_some_and(stencil_login::env::is_desktop_session)
+			{
+				child.env_remove(key);
+			}
+		}
+		let status = child
+			.arg("--exact")
+			.arg(concat!(
+				"daemon::client::tests::handshake_marks_native_only_when_opted_in_and_",
+				"gates_session_env_on_level"
+			))
+			.env_remove("TERN_CENTOS7_ORIG_XAUTHORITY")
+			.env_remove("TERN_CENTOS7_ORIG_WAYLAND_DISPLAY")
+			.env("TERN_TEST_CENTOS_HANDSHAKE", "1")
+			.env("TERN_CENTOS7_ROOT", "/bundle")
+			.env("OMP_CONFIG_ROOT", "/company")
+			.env("DISPLAY", ":0")
+			.env("XAUTHORITY", "/private/auth")
+			.env("WAYLAND_DISPLAY", "private")
+			.env("XDG_RUNTIME_DIR", "/private/run")
+			.env("XDG_SESSION_TYPE", "x11")
+			.env("TERN_CENTOS7_ORIG_DISPLAY", "exceed:22")
+			.env("TERN_CENTOS7_ORIG_XDG_RUNTIME_DIR", "/window/run")
+			.env("TERN_CENTOS7_ORIG_KDE_INJECTED", "1")
+			.status()
+			.unwrap();
+		assert!(status.success(), "{status}");
+	}
 	#[cfg(not(target_os = "linux"))]
 	assert!(
 		!follow_new

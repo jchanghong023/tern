@@ -1427,7 +1427,7 @@ impl Client {
 		}
 		#[cfg(target_os = "linux")]
 		if native && version >= wire::SESSION_ENV_LEVEL && identity.acting().method == Method::Local {
-			let vars = stencil_login::env::desktop_session();
+			let vars = crate::profile::desktop_session();
 			if kind == ClientKind::Window || !vars.is_empty() {
 				shared.send(&Request::SessionEnv(vars));
 			}

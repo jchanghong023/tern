@@ -28,18 +28,20 @@ use crate::{
 /// [`install`] ran.
 pub struct Home {
 	/// The log directory (`None` without one: no home, no `<prefix>_LOG_DIR`).
-	pub dir:      Option<PathBuf>,
+	pub dir:       Option<PathBuf>,
+	/// Explicit destination for errors and crash reports.
+	pub error_dir: Option<PathBuf>,
 	/// The role.
-	pub role:     String,
+	pub role:      String,
 	/// The target prefixes logged from `info` (`stencil` and the app's).
-	pub ours:     Vec<String>,
+	pub ours:      Vec<String>,
 	/// The directives a profile records without any of its own.
-	pub profile:  String,
+	pub profile:   String,
 	/// The variable that moves the log directory (`STENCIL_LOG_DIR`).
-	pub dir_var:  String,
+	pub dir_var:   String,
 	/// The most verbose level the log file and standard error let through
 	/// for dependencies; a recording profile may raise `log`'s past it.
-	dependencies: LevelFilter,
+	dependencies:  LevelFilter,
 }
 
 #[cfg(test)]
@@ -49,6 +51,7 @@ impl Home {
 		let ours = ours(&Config::new("Test", "test"));
 		Self {
 			dir: Some(dir.to_owned()),
+			error_dir: None,
 			role: "test".to_owned(),
 			profile: directives(&ours, "trace", None),
 			ours,
@@ -132,14 +135,13 @@ pub fn install(config: Config<'_>) {
 		.map(PathBuf::from)
 		.or_else(|| config.log_dir.map(std::path::Path::to_path_buf))
 		.or_else(|| Env::current().log_dir(config.app));
-	let opened = match (&dir, config.file) {
-		(Some(dir), true) => Some(file::LogFile::open(dir, config.role)),
-		_ => None,
-	};
-	let (log, unopened) = match opened {
-		Some(Ok(log)) => (Some(log), None),
-		Some(Err(e)) => (None, Some(e)),
-		None => (None, None),
+	let error_dir = std::env::var_os(var("ERROR_LOG_DIR"))
+		.filter(|dir| !dir.is_empty())
+		.map(PathBuf::from);
+	let (log, unopened) = if config.file {
+		file::LogFile::open(dir.as_deref(), error_dir.as_deref(), config.role)
+	} else {
+		(None, None)
 	};
 	let stderr_level = if config.stderr {
 		dependency_level(&stderr_filter, &ours)
@@ -151,9 +153,14 @@ pub fn install(config: Config<'_>) {
 	} else {
 		LevelFilter::OFF
 	});
-	let crash_dir = dir
-		.clone()
-		.filter(|_| log.is_some() && config.crash.is_some());
+	let spool = config.file && (log.is_some() || error_dir.is_some());
+	// A blocked error file need not prevent saving reports alongside it.
+	// Fall back only if the directory itself is unavailable.
+	let error_dir = error_dir.filter(|root| {
+		Some(root) == dir.as_ref()
+			|| log.as_ref().is_none_or(file::LogFile::has_error_file)
+			|| root.is_dir()
+	});
 	let log_layer = log.map(|log| {
 		LogCallbacks::<_, true>(
 			fmt::layer()
@@ -184,6 +191,7 @@ pub fn install(config: Config<'_>) {
 	let profile_default = directives(&ours, "trace", config.profile);
 	let _ = HOME.set(Home {
 		dir,
+		error_dir,
 		role: config.role.to_owned(),
 		ours,
 		profile: profile_default,
@@ -195,7 +203,7 @@ pub fn install(config: Config<'_>) {
 		.with_max_level(dependencies.as_log())
 		.init();
 	hook_panics();
-	if let (Some(dir), Some(hooks)) = (&crash_dir, config.crash) {
+	if spool && let (Some(dir), Some(hooks)) = (crate::crash::log_dir(), config.crash) {
 		crate::crash::enable(dir, config.role, hooks);
 	}
 	// SAFETY: `at_exit` is an `extern "C" fn()` that never unwinds (it only
@@ -213,7 +221,7 @@ pub fn install(config: Config<'_>) {
 		tracing::warn!("{why}; using the default filter");
 	}
 	if let Some(e) = unopened {
-		tracing::warn!(error = %e, "no log file");
+		tracing::warn!(error = %e, "cannot open regular log file");
 	}
 	let trace_var = var("TRACE");
 	let trace = std::env::var(&trace_var)

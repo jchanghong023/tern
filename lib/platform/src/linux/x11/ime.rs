@@ -11,10 +11,10 @@
 //! segments of compound text, which `ibus-x11` sends CJK text without.)
 //!
 //! Nothing happens until a text field is focused. Without `XMODIFIERS`
-//! keys go straight to xkbcommon unless the user explicitly connects to
-//! IBus; `@im=none` always stays off. The first focused field connects to
-//! the server listed in the root's `XIM_SERVERS`, opens the input method,
-//! picks an on-the-spot style when offered (`XIMPreeditCallbacks`, else
+//! the CentOS bundle discovers a live IBus selection; other builds require
+//! explicit opt-in. `@im=none` always stays off. The first focused field
+//! connects to the server listed in the root's `XIM_SERVERS`, opens the input
+//! method, picks an on-the-spot style when offered (`XIMPreeditCallbacks`, else
 //! over-the-spot) and creates an input context per window. While a window
 //! has keyboard focus and a caret, its context is focused with the spot
 //! under the caret; key presses and releases go to the server
@@ -28,7 +28,7 @@
 //! reach [`Win::ime_done`]. Losing focus or the caret unfocuses and resets
 //! the context; text the server sends a context without focus is dropped.
 //! A server that goes away (its windows are destroyed) or stops answering
-//! (several key presses without a message for a second) is dropped and the
+//! (several unanswered presses and a failed probe) is dropped and the
 //! keys it left unanswered are typed directly. Retry even without another
 //! focus or registration event; those events skip the backoff. The optional
 //! engine name comes from the desktop, never from keys or preedit.
@@ -55,7 +55,7 @@ use x11rb::{
 	wrapper::ConnectionExt as _,
 };
 
-use super::{Conn, engine};
+use super::{CENTOS7_CORE, Conn, engine};
 use crate::linux::{
 	now,
 	shared::{Message, Shared},
@@ -144,9 +144,9 @@ const SENT: usize = 64;
 /// counts as stuck.
 const UNANSWERED: usize = 4;
 /// See [`UNANSWERED`].
-const SILENCE: f64 = 1.0;
+const SILENCE: f64 = if CENTOS7_CORE { 2.0 } else { 1.0 };
 /// A lost handshake or create-context reply must not strand later requests.
-const NEGOTIATION: f64 = 4.0;
+const NEGOTIATION: f64 = if CENTOS7_CORE { 8.0 } else { 4.0 };
 
 /// Whether this window can use its X11 input method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,8 +191,11 @@ enum Failure {
 
 /// The connection to the XIM server and the windows' input contexts.
 pub struct Ime {
-	/// Set by XMODIFIERS or by explicitly connecting to IBus from the app.
+	/// A configured server, discovered IBus or explicit app selection.
 	server:   OnceCell<String>,
+	/// Probe once on first use, then only on XIM_SERVERS changes.
+	discover: bool,
+	probed:   Cell<bool>,
 	/// Respect an explicit @im=none even when IBus is running.
 	disabled: bool,
 	/// The connection and what it serves.
@@ -215,6 +218,8 @@ struct State {
 	retry:        Option<f64>,
 	/// Handshake or oldest pending context creation deadline.
 	pending:      Option<f64>,
+	/// Unsent core events for the current field while CREATE_IC is in flight.
+	waiting:      Vec<WaitingKey>,
 	/// Consecutive failures since a context was made.
 	failures:     u32,
 	/// Diagnostic history survives a successful reconnect.
@@ -414,6 +419,25 @@ struct Context {
 	caret_shown: bool,
 }
 
+/// Keep the original wire fields until we know the IC and its event mask.
+struct WaitingKey {
+	event:  xproto::KeyPressEvent,
+	repeat: bool,
+}
+
+impl WaitingKey {
+	fn key(&self) -> Sent {
+		Sent {
+			window:  self.event.event,
+			keycode: self.event.detail,
+			down:    self.event.response_type == xproto::KEY_PRESS_EVENT,
+			repeat:  self.repeat,
+			time:    self.event.time,
+			state:   self.event.state.into(),
+		}
+	}
+}
+
 /// A key event sent to the server.
 #[derive(Clone, Copy, Debug)]
 struct Sent {
@@ -494,13 +518,26 @@ impl State {
 		self.failures = self.failures.saturating_add(1);
 	}
 
+	fn enqueue(&mut self, key: WaitingKey) -> Result<(), WaitingKey> {
+		if self.waiting.len() == SENT {
+			return Err(key);
+		}
+		self.waiting.push(key);
+		Ok(())
+	}
+
+	fn replay_waiting(&mut self, actions: &mut Vec<Action>) {
+		actions.extend(self.waiting.drain(..).map(|key| Action::Key(key.key())));
+	}
+
 	fn set_target(&mut self, target: Option<(Window, [i16; 2])>, element: u64) {
-		if (self.target.map(|t| t.0), self.element) != (target.map(|t| t.0), element)
-			&& let Some(session) = &mut self.session
-		{
+		if (self.target.map(|t| t.0), self.element) != (target.map(|t| t.0), element) {
 			// Never replay a stalled key into the next field or window.
-			session.answered();
-			session.sent.clear();
+			self.waiting.clear();
+			if let Some(session) = &mut self.session {
+				session.answered();
+				session.sent.clear();
+			}
 		}
 		self.target = target;
 		self.element = element;
@@ -510,13 +547,18 @@ impl State {
 impl Ime {
 	/// No connection yet; the server's name from `XMODIFIERS`.
 	pub fn new() -> Self {
-		let modifiers = std::env::var("XMODIFIERS").unwrap_or_default();
+		Self::configured(std::env::var("XMODIFIERS").as_deref().unwrap_or_default(), CENTOS7_CORE)
+	}
+
+	fn configured(modifiers: &str, centos: bool) -> Self {
 		let server = OnceCell::new();
-		if let Some(name) = server_name(&modifiers) {
+		if let Some(name) = server_name(modifiers) {
 			tracing::debug!(server = name, "XIM server named");
 			let _ = server.set(name);
 		}
 		Self {
+			discover: centos && modifiers.trim().is_empty(),
+			probed: Cell::new(false),
 			disabled: modifiers.split('@').any(|part| part.trim() == "im=none"),
 			server,
 			state: RefCell::new(State::default()),
@@ -607,8 +649,7 @@ impl Ime {
 		if self.disabled || self.server().is_some_and(|name| name != "ibus") {
 			return;
 		}
-		// A desktop launcher can omit XMODIFIERS. Only a user request opts
-		// this process in; leave the environment and other apps untouched.
+		// Manual selection also opts in to retries before the service starts.
 		if self.server().is_none() {
 			let _ = self.server.set("ibus".into());
 			if let Some(win) = shared
@@ -716,7 +757,7 @@ impl Ime {
 	/// windows going away, `XIM_SERVERS` changing; notes the keyboard state.
 	/// Whether it was consumed.
 	pub fn handle(&self, x: &Conn, shared: &Shared, event: &Event) -> bool {
-		if self.server().is_none() {
+		if self.server().is_none() && !self.discover {
 			return false;
 		}
 		let mut actions = Vec::new();
@@ -751,7 +792,7 @@ impl Ime {
 	/// while it has keyboard focus, a caret and the input method on, else
 	/// unfocuses and resets it.
 	pub fn sync_text_input(&self, x: &Conn, win: &Win, window: Window) {
-		if self.server().is_none() {
+		if self.server().is_none() && !self.discover {
 			return;
 		}
 		let focused = win.shared.seat.keyboard_focus.get() == Some(win.id);
@@ -771,14 +812,35 @@ impl Ime {
 			state.observer = None;
 		}
 		if focused || state.target.is_some_and(|t| t.0 == window) {
-			state.set_target(spot.map(|spot| (window, spot)), win.input_element.get());
+			let element = win.input_element.get();
+			let switched = CENTOS7_CORE
+				&& spot.is_some()
+				&& state.target.is_some_and(|t| t.0 == window)
+				&& state.element != element;
+			if switched {
+				state.set_target(None, 0);
+				self.reconcile(x, &mut state);
+			}
+			state.set_target(spot.map(|spot| (window, spot)), element);
+			if switched {
+				drop(state);
+				win.reset_composition();
+				state = self.state.borrow_mut();
+			}
 		}
 		self.reconcile(x, &mut state);
 	}
 
 	/// Converts an XI2 key to the core event XIM expects.
-	pub fn filter_key(&self, x: &Conn, e: &xinput::KeyPressEvent, down: bool, repeat: bool) -> bool {
-		self.forward_key(x, e.event, down, repeat, || xproto::KeyPressEvent {
+	pub fn filter_key(
+		&self,
+		x: &Conn,
+		shared: &Shared,
+		e: &xinput::KeyPressEvent,
+		down: bool,
+		repeat: bool,
+	) -> bool {
+		self.forward_key(x, shared, e.event, repeat, || xproto::KeyPressEvent {
 			response_type: if down {
 				xproto::KEY_PRESS_EVENT
 			} else {
@@ -806,11 +868,11 @@ impl Ime {
 	pub fn filter_core_key(
 		&self,
 		x: &Conn,
+		shared: &Shared,
 		e: &xproto::KeyPressEvent,
-		down: bool,
 		repeat: bool,
 	) -> bool {
-		self.forward_key(x, e.event, down, repeat, || *e)
+		self.forward_key(x, shared, e.event, repeat, || *e)
 	}
 
 	/// Sends a key to the focused input context. If it was not forwarded,
@@ -818,8 +880,8 @@ impl Ime {
 	fn forward_key(
 		&self,
 		x: &Conn,
+		shared: &Shared,
 		window: Window,
-		down: bool,
 		repeat: bool,
 		event: impl FnOnce() -> xproto::KeyPressEvent,
 	) -> bool {
@@ -830,40 +892,35 @@ impl Ime {
 		let Some(session) = state.session.as_mut().filter(|s| s.stage == Stage::Ready) else {
 			return false;
 		};
-		let bit = if down { KEY_PRESS } else { KEY_RELEASE };
-		let Some((id, sync)) = session
-			.contexts
-			.iter()
-			.find(|c| c.window == window && c.focused && c.forward & bit != 0)
-			.and_then(|c| Some((c.id?, c.sync & bit != 0)))
-		else {
-			return false;
-		};
-		let event = event();
-		let key = Sent {
-			window,
-			keycode: event.detail,
-			down,
-			repeat,
-			time: event.time,
-			state: u16::from(event.state),
-		};
-		let wire: [u8; 32] = (&event).into();
-		let im = session.im;
-		let buf = session.link.start(FORWARD_EVENT);
-		put16(buf, im);
-		put16(buf, id);
-		put16(buf, if sync { SYNCHRONOUS } else { 0 });
-		put16(buf, 0);
-		buf.extend_from_slice(&wire);
-		session.link.send(x);
-		session.remember(key);
-		true
+		if CENTOS7_CORE
+			&& session
+				.contexts
+				.iter()
+				.any(|c| c.window == window && c.id.is_none())
+		{
+			if state.target.map(|t| t.0) != Some(window) {
+				return false;
+			}
+			if let Err(extra) = state.enqueue(WaitingKey { event: event(), repeat }) {
+				// Treat a full queue as an early timeout. Dispatch the overflow
+				// in the same guarded batch; an earlier Tab may change focus.
+				let mut actions = Vec::new();
+				state.failed(Failure::Timeout, now());
+				close(x, &mut state, true, &mut actions);
+				actions.push(Action::Key(extra.key()));
+				drop(state);
+				self.run(x, shared, actions);
+			}
+			return true;
+		}
+		session
+			.forward(x, WaitingKey { event: event(), repeat })
+			.is_ok()
 	}
 
 	/// `window` is being destroyed: its input context goes too.
 	pub fn forget(&self, x: &Conn, window: Window) {
-		if self.server().is_none() {
+		if self.server().is_none() && !self.discover {
 			return;
 		}
 		let mut state = self.state.borrow_mut();
@@ -952,9 +1009,21 @@ impl Ime {
 						put16(buf, id);
 						link.send(x);
 					}
+					// A delayed commit carries only the context id, not the
+					// field. Retire that id before rapid re-focus on remote X.
+					if CENTOS7_CORE {
+						let buf = link.start(DESTROY_IC);
+						put16(buf, *im);
+						put16(buf, id);
+						link.send(x);
+						context.window = x11rb::NONE;
+					}
 				},
 				None => {},
 			}
+		}
+		if CENTOS7_CORE {
+			contexts.retain(|c| c.window != x11rb::NONE || c.id.is_none());
 		}
 		let Some((window, spot)) = target else {
 			return;
@@ -1006,12 +1075,26 @@ impl Ime {
 			.map_or(x11rb::NONE, |reply| reply.owner)
 	}
 
+	fn select_owner(&self, lookup: impl FnOnce(&str) -> Window) -> Option<Window> {
+		if let Some(name) = self.server() {
+			return Some(lookup(name));
+		}
+		if !self.discover || self.probed.replace(true) {
+			return None;
+		}
+		let owner = lookup("ibus");
+		if owner == x11rb::NONE {
+			return None;
+		}
+		let _ = self.server.set("ibus".into());
+		Some(owner)
+	}
+
 	fn connect(&self, x: &Conn, state: &mut State) {
-		let Some(name) = self.server() else {
+		let Some(owner) = self.select_owner(|name| Self::owner(x, name)) else {
 			return;
 		};
 		state.attempts += 1;
-		let owner = Self::owner(x, name);
 		if owner == x11rb::NONE {
 			state.failed(Failure::Missing, now());
 			return;
@@ -1058,7 +1141,7 @@ impl Ime {
 			data:          ClientMessageData::from([client, 0, 0, 0, 0]),
 		};
 		let _ = x.xcb.send_event(false, owner, EventMask::NO_EVENT, event);
-		tracing::debug!(server = name, owner, "connecting to the XIM server");
+		tracing::debug!(server = ?self.server(), owner, "connecting to the XIM server");
 		state.session = Some(Session {
 			stage: Stage::XConnect,
 			owner,
@@ -1078,6 +1161,7 @@ impl Ime {
 
 	/// A replacement may take over before the old owner destroys its windows.
 	fn servers_changed(&self, x: &Conn, actions: &mut Vec<Action>) {
+		self.probed.set(false);
 		let mut state = self.state.borrow_mut();
 		if let Some(session) = &state.session {
 			if self
@@ -1457,12 +1541,33 @@ impl Ime {
 				state.pending = None;
 			}
 			self.reconcile(x, state);
+			if !state.waiting.is_empty()
+				&& let Some(session) = &mut state.session
+				&& session.contexts.iter().any(|c| c.focused)
+			{
+				for key in state.waiting.drain(..) {
+					if let Err(local) = session.forward(x, key) {
+						actions.push(Action::Key(local));
+					}
+				}
+			}
 		}
 	}
 
 	/// Runs `actions` on the windows.
 	fn run(&self, x: &Conn, shared: &Shared, actions: Vec<Action>) {
+		if actions.is_empty() {
+			return;
+		}
+		let element = self.state.borrow().element;
 		for action in actions {
+			// A replayed Tab can move focus during the batch.
+			if CENTOS7_CORE && let Action::Key(key) = &action {
+				let state = self.state.borrow();
+				if state.element != element || state.target.map(|t| t.0) != Some(key.window) {
+					continue;
+				}
+			}
 			match action {
 				Action::Key(key) => self.replay(x, shared, key),
 				Action::Text { window, preedit, commit } => {
@@ -1545,6 +1650,30 @@ impl Session {
 		self.probe.or_else(|| self.silent.map(|t| t + SILENCE))
 	}
 
+	/// Return keys excluded by the IC's mask for local delivery.
+	fn forward(&mut self, x: &Conn, event: WaitingKey) -> Result<(), Sent> {
+		let key = event.key();
+		let bit = if key.down { KEY_PRESS } else { KEY_RELEASE };
+		let Some((id, sync)) = self
+			.contexts
+			.iter()
+			.find(|c| c.window == key.window && c.focused && c.forward & bit != 0)
+			.and_then(|c| Some((c.id?, c.sync & bit != 0)))
+		else {
+			return Err(key);
+		};
+		let wire: [u8; 32] = (&event.event).into();
+		let buf = self.link.start(FORWARD_EVENT);
+		put16(buf, self.im);
+		put16(buf, id);
+		put16(buf, if sync { SYNCHRONOUS } else { 0 });
+		put16(buf, 0);
+		buf.extend_from_slice(&wire);
+		self.link.send(x);
+		self.remember(key);
+		Ok(())
+	}
+
 	/// Remembers a key sent.
 	fn remember(&mut self, key: Sent) {
 		if self.sent.len() == SENT {
@@ -1578,11 +1707,15 @@ impl Session {
 			xproto::KEY_RELEASE_EVENT => false,
 			_ => return None,
 		};
-		let window = self
+		let context = self
 			.contexts
 			.iter()
-			.find(|c| c.id == Some(ic) && c.window != x11rb::NONE)
-			.map_or(event, |c| c.window);
+			.find(|c| c.id == Some(ic) && c.window != x11rb::NONE);
+		let window = if CENTOS7_CORE {
+			context.filter(|c| c.focused)?.window
+		} else {
+			context.map_or(event, |c| c.window)
+		};
 		let sent = self
 			.sent
 			.iter()
@@ -1694,6 +1827,7 @@ impl Link {
 /// Drops the connection (telling the server when it is still there) and
 /// its window.
 fn close(x: &Conn, state: &mut State, disconnect: bool, actions: &mut Vec<Action>) {
+	state.replay_waiting(actions);
 	state.pending = None;
 	state.observer = None;
 	let Some(mut session) = state.session.take() else {
@@ -2324,7 +2458,7 @@ mod tests {
 					same_screen: true,
 					..Default::default()
 				};
-				let filtered = ime.filter_core_key(&x, &event, down, false);
+				let filtered = ime.filter_core_key(&x, &shared, &event, false);
 				assert!(!down || filtered, "press bypassed XIM");
 			}
 		};
@@ -2364,8 +2498,36 @@ mod tests {
 			.borrow_mut()
 			.set_target(Some((window, [8, 12])), 2);
 		assert_eq!(ime.state.borrow().due(), None, "cannot replay into the next field");
+		if CENTOS7_CORE {
+			// Leave queued replies behind when the same window immediately
+			// regains focus. No commit, preedit or key can cross that boundary.
+			let mut state = ime.state.borrow_mut();
+			state.set_target(None, 0);
+			ime.reconcile(&x, &mut state);
+			state.set_target(Some((window, [8, 12])), 2);
+			ime.reconcile(&x, &mut state);
+			drop(state);
+			key(38, 40);
+			{
+				let mut state = ime.state.borrow_mut();
+				state.set_target(None, 0);
+				ime.reconcile(&x, &mut state);
+				state.set_target(Some((window, [8, 12])), 3);
+				ime.reconcile(&x, &mut state);
+			}
+			ready(&mut actions);
+			assert!(actions.is_empty(), "old field input survived rapid refocus");
+		}
 		ime.reconnect(&x, &shared);
 		ready(&mut actions);
+		if CENTOS7_CORE {
+			let mut state = ime.state.borrow_mut();
+			state.set_target(None, 0);
+			ime.reconcile(&x, &mut state);
+			state.set_target(Some((window, [8, 12])), 4);
+			ime.reconcile(&x, &mut state);
+			// Type the entire word before processing CREATE_IC_REPLY.
+		}
 		// Type nihao. Wait for visible composition before selecting the
 		// candidate.
 		for (i, code) in [57, 31, 43, 38, 32].into_iter().enumerate() {
@@ -2395,6 +2557,63 @@ mod tests {
 		x.flush();
 	}
 
+	fn waiting_key(time: u32) -> WaitingKey {
+		WaitingKey {
+			event:  xproto::KeyPressEvent {
+				response_type: if time % 3 == 2 {
+					xproto::KEY_RELEASE_EVENT
+				} else {
+					xproto::KEY_PRESS_EVENT
+				},
+				event: 7,
+				detail: 38,
+				time,
+				..Default::default()
+			},
+			repeat: time % 3 == 1,
+		}
+	}
+
+	#[test]
+	fn pending_ic_timeout_replays_once_in_order_at_capacity() {
+		let mut state = State::default();
+		state.set_target(Some((7, [0, 0])), 1);
+		for time in 0..SENT as u32 {
+			assert!(state.enqueue(waiting_key(time)).is_ok());
+		}
+		let extra = state.enqueue(waiting_key(SENT as u32)).err().unwrap();
+		state.set_target(Some((7, [20, 0])), 1);
+		state.failed(Failure::Timeout, 1.0);
+		let mut actions = Vec::new();
+		state.replay_waiting(&mut actions);
+		actions.push(Action::Key(extra.key()));
+		state.replay_waiting(&mut actions);
+		assert_eq!(actions.len(), SENT + 1);
+		for (i, action) in actions.iter().enumerate() {
+			let Action::Key(key) = action else { panic!() };
+			assert_eq!((key.window, key.time), (7, i as u32));
+			assert_eq!((key.down, key.repeat), (i % 3 != 2, i % 3 == 1));
+		}
+	}
+
+	#[test]
+	fn pending_ic_discards_input_on_field_switch_and_refocus() {
+		let mut state = State::default();
+		state.set_target(Some((7, [0, 0])), 1);
+		assert!(state.enqueue(waiting_key(0)).is_ok());
+		state.set_target(Some((7, [0, 0])), 2);
+		assert!(state.enqueue(waiting_key(1)).is_ok());
+		let mut actions = Vec::new();
+		state.replay_waiting(&mut actions);
+		assert!(matches!(actions.as_slice(), [Action::Key(Sent { time: 1, .. })]));
+		assert!(state.enqueue(waiting_key(2)).is_ok());
+		state.set_target(None, 0);
+		state.set_target(Some((7, [0, 0])), 2);
+		actions.clear();
+		state.replay_waiting(&mut actions);
+		assert!(actions.is_empty());
+	}
+
 	#[test]
 	fn missing_server_retries_in_place_but_not_while_blurred() {
 		let mut state = State::default();
@@ -2417,6 +2636,22 @@ mod tests {
 			assert!((at..=at + 16.0).contains(&state.due().unwrap()));
 		}
 		assert_eq!(state.phase(), XimState::Retrying);
+	}
+
+	#[test]
+	fn ibus_discovery_requires_a_live_owner_and_respects_selection() {
+		let ime = Ime::configured("", true);
+		assert_eq!(ime.select_owner(|_| x11rb::NONE), None);
+		assert_eq!(ime.server(), None);
+		assert_eq!(ime.select_owner(|_| panic!("caret moves must not query X")), None);
+		ime.probed.set(false);
+		assert_eq!(ime.select_owner(|name| if name == "ibus" { 42 } else { 0 }), Some(42));
+		assert_eq!(ime.server(), Some("ibus"));
+		for ime in [Ime::configured("@im=none", true), Ime::configured("", false)] {
+			assert_eq!(ime.select_owner(|_| panic!("unexpected discovery")), None);
+		}
+		let other = Ime::configured("@im=fcitx", true);
+		assert_eq!(other.select_owner(|name| if name == "fcitx" { 7 } else { 0 }), Some(7));
 	}
 
 	#[test]

@@ -33,6 +33,41 @@ The bundle loads private libraries and uses Mesa Lavapipe for CPU rendering. It 
 
 The private `libxkbcommon` and `libxkbcommon-x11` 1.13.1 read the server's keyboard layout in batches, reducing waits on remote displays at startup and when the keyboard changes. No system upgrade is needed. The X11 compose and locale tables still come from the pinned CentOS 7 `libX11-common-1.6.7-5.el7_9.noarch.rpm`. Shared Compose rules use `%S` to resolve inside the bundle, not under the host's `/usr/share/X11/locale`; language-specific rules are preserved. The bundle aliases `C.utf8` to `en_US.UTF-8` so Compose and dead keys work with `LANG=C.utf8`. Library and RPM notices are under `licenses/driver/` and `licenses/centos7/`; the DejaVu fallback font is listed in `provenance/noarch-data.tsv`.
 
+### Small home quotas and shared NFS storage
+
+If OMP already uses `OMP_CONFIG_ROOT`, use the same login shell to start `run.csh`, `run-fast.csh` or `run-safe.csh`. Otherwise set it in `~/.cshrc` and start a new shell. Choose your own writable, persistent NFS directory, not a shared team directory:
+
+```tcsh
+setenv OMP_CONFIG_ROOT "/tmpdata/your-account/omp-data"
+```
+
+No other Tern variable is needed. Leave `OMP_OFFLINE` as configured for OMP. Use an absolute path outside your home, `/tmp`, `/local` and `/dev/shm`. The root must belong to you and must not be writable by your group or other users. An inherited setgid bit is fine, for example `2750` on the root and `2700` on private directories. Invalid or inaccessible roots stop startup instead of falling back to home. Tern creates its own private `tern/` tree, without moving OMP files or changing their permissions.
+
+| Under `$OMP_CONFIG_ROOT/tern/` | Contents |
+| --- | --- |
+| `config/`, `state/`, `data/` | Shared preferences, themes, shortcuts and persistent application data, including file-backed credentials |
+| `hosts/<key>/` | Sessions, window layout, scrollback, plugin data and the session lock for this host and profile |
+| `browser/<key>/` | Browser profiles and website logins |
+| `plugins/` | Shared plugin installations |
+| `runtime/<key>/` | Managed tools for this host only. Use storage that allows execution |
+| `logs/<key>/` | Errors and crash reports, even when regular logs cannot open |
+
+Caches, regular logs, temporary files and communication sockets use `cache/`, `logs/`, `tmp/` and `run/` under `/dev/shm/tern-<UID>/`, each with a separate host/profile key. If shared memory is unavailable, these directories go under `hosts/<key>/volatile/` in the same persistent tree. Files there can outlive a reboot. Do not switch storage while Tern is running. Keep the machine ID, hostname and root path stable.
+
+These paths apply to Tern, not commands you run in a terminal. Your shell still sees its usual home and environment. Changing `OMP_CONFIG_ROOT` selects another profile; it does not import previous settings or sessions. To revisit the old profile, quit Tern completely and start it with the original environment.
+
+### Without OMP_CONFIG_ROOT
+
+The launchers share settings but keep sessions, scrollback and window state separate by host and profile. The default daemon socket and lock live in a private `/dev/shm/tern-UID-…` directory, not on the shared drive. The matching `hosts/tern-UID-…` directory under `${XDG_STATE_HOME:-$HOME/.local/state}/tern` (or `TERN_CONFIG_DIR` when set) persists across reboots. Keep the hostname and machine ID stable. Set `TERN_DAEMON_SOCKET` only to deliberately select another socket.
+
+**Upgrading from an older bundle:** the first launch starts a separate session. Existing snapshots are not deleted or imported automatically because they may belong to a different host. Save work and quit the old GUI normally first. To reopen old sessions, use the previous bundle on the original host; do not run it concurrently from another host sharing that home. Do not copy live sockets or locks.
+
+### Chinese text and Windows clipboard
+
+The archive includes Noto Sans CJK Regular for Chinese fallback, with its license in `licenses/fonts-noto-cjk/`. The launchers look for an installed UTF-8 character locale when the requested UTF-8 locale is missing or the session uses C, POSIX or a legacy Chinese encoding. They do not convert existing files. With `XMODIFIERS` unset, Tern looks for a running IBus XIM service; a configured input method or `@im=none` takes precedence.
+
+For Chinese text, enable Unicode clipboard exchange in the X server. Tern prefers UTF-8, normalizes Windows line endings on paste and allows slow text transfers to progress in chunks. A bridge that supports only Latin-1 `STRING` cannot carry Chinese.
+
 ### Browser blocks
 
 The bundle includes precompiled ABKit 0.2.11 for musl and its private runtime. Open a browser block in Tern and use the usual split controls to place it alongside a terminal or another block. The archive can be installed and launched offline, but websites still need network access.
@@ -54,6 +89,8 @@ All three launchers are in the same archive. Execute them rather than sourcing t
 **Save your work and quit Tern normally, completely, before switching modes.** If the GUI is still running, another launch can hand its request to that process, which keeps the previous mode. Once it has exited, run the desired launcher. Do not kill Tern or remove its configuration, daemon socket, or session data to switch modes.
 
 Adaptive and fast default to an opaque window with no overscroll bounce and a 60 fps ceiling. Adaptive normally paces background work around 30 fps; 60 fps is a ceiling, not a target. Safe keeps the earlier transparent material, overscroll bounce and 30 fps default.
+
+On older servers, adaptive and fast prioritize typing and its terminal echo over bulk output. Without Present, they can also reuse pixels across larger scroll jumps when output arrives in batches.
 
 Values saved in the settings file take precedence over the selected mode's defaults. The older 30 fps default is indistinguishable from an unset value if it was never saved, so the selected mode's default applies. To keep adaptive's X11 behavior while capping the frame rate at 30 fps, launch adaptive and select 30 fps in Settings.
 

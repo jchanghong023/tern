@@ -402,13 +402,37 @@ const LIBRARY: &str = "WPEWebKit-2.0.dll";
 
 /// The ABKit engine installed for this user: `~/.o2/lib/abkit`, where omp
 /// runs it from too.
-fn installed_dir() -> Option<PathBuf> {
-	Some(
-		stencil_os::user::home()?
-			.join(".o2")
-			.join("lib")
-			.join("abkit"),
-	)
+fn installed_dir(env: stencil_os::user::Env<'_>) -> Option<PathBuf> {
+	#[cfg(target_os = "linux")]
+	if let Some(root) = env
+		.path("TERN_CENTOS7_ROOT")
+		.filter(|root| root.is_absolute())
+	{
+		let run = env.path("TERN_CENTOS7_RUNTIME")?;
+		return Some(
+			root
+				.join("runtime")
+				.join(run.file_name()?)
+				.join("lib/abkit"),
+		);
+	}
+	Some(env.home()?.join(".o2").join("lib").join("abkit"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn centos7_abkit_uses_the_same_host_link_after_runtime_fallback() {
+	for run in ["/dev/shm/tern-1000/run/a", "/shared/tern/hosts/a/volatile/run/a"] {
+		let vars = |key: &str| match key {
+			"TERN_CENTOS7_ROOT" => Some("/shared/tern".into()),
+			"TERN_CENTOS7_RUNTIME" => Some(run.into()),
+			_ => None,
+		};
+		assert_eq!(
+			installed_dir(stencil_os::user::Env::new(&vars)),
+			Some(PathBuf::from("/shared/tern/runtime/a/lib/abkit"))
+		);
+	}
 }
 
 /// The directory of the user's ABKit engine (its library with its helper
@@ -422,7 +446,7 @@ fn installed_dir() -> Option<PathBuf> {
 fn installed(file: &str) -> Option<PathBuf> {
 	let dir = match std::env::var_os("STENCIL_WEBKIT_DIR") {
 		Some(dir) => PathBuf::from(dir),
-		None => installed_dir()?,
+		None => installed_dir(stencil_os::user::Env::current())?,
 	};
 	let dir = dunce::canonicalize(dir).ok()?;
 	dir.join(file).is_file().then_some(dir)

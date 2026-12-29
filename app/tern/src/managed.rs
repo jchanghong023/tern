@@ -294,9 +294,10 @@ pub struct Root {
 	dir:     PathBuf,
 	/// The tool installed there.
 	tool:    &'static Tool,
-	/// The link to the version in use: a command's `bin/<exe>`, an engine's
-	/// link under the home folder (`~/.o2/lib/abkit`).
+	/// The link to the version in use.
 	current: PathBuf,
+	/// Whether the manager may also change the user's shell installation.
+	global:  bool,
 }
 
 impl Root {
@@ -310,6 +311,19 @@ impl Root {
 
 	/// [`Self::locate`] in `env`.
 	fn locate_in(tool: &'static Tool, env: Env<'_>) -> Option<Self> {
+		#[cfg(target_os = "linux")]
+		if let Some(root) = env.path("TERN_CENTOS7_ROOT") {
+			// Pruning sees only local processes. Keep the host key, not the
+			// volatile parent that changes when shared memory is unavailable.
+			let run = env.path("TERN_CENTOS7_RUNTIME")?;
+			let runtime = root.join("runtime").join(run.file_name()?);
+			let dir = runtime.join(tool.name);
+			let current = match tool.kind {
+				Kind::Command(_) => dir.join("bin").join(tool.exe),
+				Kind::Engine(_) => runtime.join("lib").join(tool.name),
+			};
+			return Some(Self { dir, tool, current, global: false });
+		}
 		let tern = if env.path(crate::settings::CONFIG_DIR_ENV).is_some() {
 			crate::settings::config_dir_in(env)
 		} else if cfg!(target_os = "linux") {
@@ -342,7 +356,7 @@ impl Root {
 				.iter()
 				.fold(home.to_path_buf(), |at, part| at.join(part)),
 		};
-		Self { dir, tool, current }
+		Self { dir, tool, current, global: true }
 	}
 
 	/// The tool installed here.
@@ -2196,7 +2210,7 @@ fn check(
 	// A command is linked for the user's shells once there is something to
 	// run; an engine's link is its own placement.
 	let linked = match root.tool.kind {
-		Kind::Command(_) if installed.is_some() => (outside.link)(root, &state),
+		Kind::Command(_) if root.global && installed.is_some() => (outside.link)(root, &state),
 		Kind::Command(_) => {
 			global::Linked { other: (outside.survey)(root), ..global::Linked::default() }
 		},
@@ -2234,7 +2248,9 @@ fn stop(root: &Root, outside: Outside) -> Result<(), String> {
 	let state = root.load();
 	match root.tool.kind {
 		Kind::Command(_) => {
-			(outside.unlink)(root, &state);
+			if root.global {
+				(outside.unlink)(root, &state);
+			}
 			match fs::remove_dir_all(root.bin()) {
 				Err(error) if error.kind() != io::ErrorKind::NotFound => {
 					tracing::warn!(
@@ -2261,6 +2277,27 @@ fn stop(root: &Root, outside: Outside) -> Result<(), String> {
 		.map_err(|e| fail(root.dir(), e))?;
 	tracing::info!(tool = root.tool.name, "tool no longer managed");
 	Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn centos7_tools_need_neither_home_nor_an_executable_cache() {
+	for run in ["/dev/shm/tern-1000/run/a", "/shared/tern/hosts/a/volatile/run/a"] {
+		let vars = |key: &str| match key {
+			"TERN_CENTOS7_ROOT" => Some("/shared/tern".into()),
+			"TERN_CENTOS7_RUNTIME" => Some(run.into()),
+			"TERN_CONFIG_DIR" => Some("/shared/tern/config".into()),
+			"XDG_CACHE_HOME" => Some("/dev/shm/cache".into()),
+			_ => None,
+		};
+		let env = Env::new(&vars);
+		let command = Root::locate_in(&OMP, env).unwrap();
+		assert_eq!(command.current(), Path::new("/shared/tern/runtime/a/omp/bin/omp"));
+		assert!(!command.global);
+		let engine = Root::locate_in(&ABKIT, env).unwrap();
+		assert_eq!(engine.current(), Path::new("/shared/tern/runtime/a/lib/abkit"));
+		assert_eq!(engine.versions(), Path::new("/shared/tern/runtime/a/abkit/versions"));
+	}
 }
 
 #[cfg(all(test, unix))]

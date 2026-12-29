@@ -261,10 +261,16 @@ pub fn crash_context(key: &str, value: &str) {
 	context.insert(key.to_owned(), value.to_owned());
 }
 
+/// Root for errors and saved reports, normally the regular log directory.
+pub fn log_dir() -> Option<&'static Path> {
+	let home = crate::native::HOME.get()?;
+	home.error_dir.as_deref().or(home.dir.as_deref())
+}
+
 /// The folder this process's reports go to, and the one an uploader reads
 /// (`None` before [`init`](crate::init) or without a log directory).
 pub fn folder() -> Option<PathBuf> {
-	crate::log_dir().map(|dir| dir.join(DIR))
+	log_dir().map(|dir| dir.join(DIR))
 }
 
 /// Turns reports on for this process: into `<log_dir>/crashes`, with

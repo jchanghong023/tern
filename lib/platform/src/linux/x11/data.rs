@@ -6,7 +6,7 @@
 //! drags' selections it converts and is the source window of its drags.
 //! The clipboard and primary selection other clients own are converted on
 //! a connection of their own ([`Requestor`]), on whichever thread reads
-//! them (a paste reads on a worker), each step bounded by [`READ_TIMEOUT`]
+//! them (a paste reads on a worker), with a fresh timeout per step
 //! (large ones arrive in `INCR` chunks); this process's own selections and
 //! drag are answered from memory, since asking itself would wait on
 //! itself. Large flavors go out in `INCR` chunks paced by the requestor's
@@ -416,7 +416,11 @@ impl Data {
 	/// records it in `own` (empty when the server refuses).
 	fn claim(&self, x: &Conn, selection: Atom, payload: Payload, own: &RefCell<Option<Owned>>) {
 		let helper = self.helper(x);
-		let payload = Arc::new(payload);
+		let payload = Arc::new(if super::CENTOS7_CORE {
+			exceed_payload(payload)
+		} else {
+			payload
+		});
 		let owned = acquire(x, helper, selection).map(|time| Owned { payload, time });
 		if owned.is_none() {
 			tracing::warn!(selection = ?x.atom_name(selection), "cannot own a selection");
@@ -628,8 +632,8 @@ impl Data {
 	fn fetch(&self, x: &Conn, selection: Atom, mime: &str, time: Timestamp) -> Option<Vec<u8>> {
 		let (helper, atoms) = (self.helper(x), self.atoms(x));
 		let (kind, bytes) =
-			convert(x.xcb, &atoms, helper, selection, x.atom(mime), time, |timeout, wanted| {
-				x.wait_for(timeout, wanted)
+			convert(x.xcb, &atoms, helper, selection, x.atom(mime), time, |_, wanted| {
+				x.wait_for(READ_TIMEOUT, wanted)
 			})?;
 		Some(utf8(kind, bytes))
 	}
@@ -1311,9 +1315,15 @@ fn read_property(xcb: &XCBConnection, window: Window, property: Atom) -> Option<
 	}
 }
 
+/// Each conversion step gets its own idle deadline.
+#[derive(Clone, Copy)]
+enum Step {
+	Answer,
+	Chunk,
+}
+
 /// Converts `selection` to `target` into `property` of `window` on `xcb`
-/// and reads it (`INCR` transfers whole), each step bounded by
-/// [`READ_TIMEOUT`]: its type and bytes. `wait_for` waits for the
+/// and reads it (`INCR` transfers whole). `wait_for` waits for the
 /// connection's next event its predicate picks, keeping or dropping the
 /// rest as the connection needs.
 fn convert(
@@ -1323,13 +1333,13 @@ fn convert(
 	selection: Atom,
 	target: Atom,
 	time: Timestamp,
-	wait_for: impl Fn(Duration, &dyn Fn(&Event) -> bool) -> Option<Event>,
+	wait_for: impl Fn(Step, &dyn Fn(&Event) -> bool) -> Option<Event>,
 ) -> Option<(Atom, Vec<u8>)> {
 	let property = atoms.STENCIL_SELECTION;
 	let _ = xcb.delete_property(window, property);
 	xcb.convert_selection(window, selection, target, property, time)
 		.ok()?;
-	let notified = wait_for(READ_TIMEOUT, &|event: &Event| {
+	let notified = wait_for(Step::Answer, &|event: &Event| {
 		matches!(event, Event::SelectionNotify(e)
 			if e.requestor == window && e.selection == selection && e.target == target)
 	});
@@ -1349,7 +1359,7 @@ fn convert(
 	let mut whole = Vec::new();
 	let mut kind = NONE;
 	loop {
-		let ready = wait_for(READ_TIMEOUT, &|event: &Event| {
+		let ready = wait_for(Step::Chunk, &|event: &Event| {
 			matches!(event, Event::PropertyNotify(e)
 				if e.window == window && e.atom == notified.property && e.state == Property::NEW_VALUE)
 		});
@@ -1461,7 +1471,9 @@ impl Requestor {
 	}
 
 	/// `selection` converted to `target`: its type and bytes.
-	fn convert(&self, selection: Atom, target: Atom) -> Option<(Atom, Vec<u8>)> {
+	fn convert(&self, selection: Atom, target: Atom, slow_text: bool) -> Option<(Atom, Vec<u8>)> {
+		// The initial answer must be prompt for format fallback. Once INCR
+		// starts, each new chunk earns a fresh idle interval on this worker.
 		convert(
 			&self.xcb,
 			&self.atoms,
@@ -1469,16 +1481,25 @@ impl Requestor {
 			selection,
 			target,
 			CURRENT_TIME,
-			|timeout, wanted| self.wait_for(timeout, wanted),
+			|step, wanted| {
+				let idle = match step {
+					Step::Chunk if slow_text => TRANSFER_IDLE,
+					_ => READ_TIMEOUT,
+				};
+				self.wait_for(idle, wanted)
+			},
 		)
 	}
 
 	/// The media types `selection`'s owner offers, without the selection
 	/// protocol's own targets such as `TARGETS`.
 	fn targets(&self, selection: Atom) -> Vec<String> {
-		let Some((_, bytes)) = self.convert(selection, self.atoms.TARGETS) else {
+		let Some((kind, bytes)) = self.convert(selection, self.atoms.TARGETS, false) else {
 			return Vec::new();
 		};
+		if super::CENTOS7_CORE && kind != u32::from(AtomEnum::ATOM) && kind != self.atoms.TARGETS {
+			return Vec::new();
+		}
 		let mut targets = names(&self.xcb, &atoms_of(&bytes));
 		targets.retain(|mime| !PROTOCOL_TARGETS.contains(&mime.as_str()));
 		targets
@@ -1493,7 +1514,16 @@ impl Requestor {
 			.reply()
 			.ok()?
 			.atom;
-		let (kind, bytes) = self.convert(selection, target)?;
+		let text = super::CENTOS7_CORE && EXCEED_TEXT.contains(&mime);
+		let (kind, bytes) = self.convert(selection, target, text)?;
+		if text
+			&& kind != target
+			&& kind != self.atoms.UTF8_STRING
+			&& kind != u32::from(AtomEnum::STRING)
+		{
+			// In particular, COMPOUND_TEXT is not UTF-8.
+			return None;
+		}
 		Some(utf8(kind, bytes))
 	}
 }
@@ -1522,7 +1552,77 @@ struct Converted {
 	offered:   OnceLock<Vec<String>>,
 }
 
+/// X atom names are case sensitive even for MIME charsets.
+const EXCEED_TEXT: [&str; 9] = [
+	"UTF8_STRING",
+	"text/plain;charset=utf-8",
+	"text/plain;charset=UTF-8",
+	"text/plain; charset=utf-8",
+	"text/plain; charset=UTF-8",
+	"text/plain;charset=utf8",
+	"text/plain",
+	"TEXT",
+	"STRING",
+];
+
+/// Offer the bridge's preferred spelling first, sharing the UTF-8 backing
+/// store. STRING is still converted to Latin-1 only when requested.
+fn exceed_payload(mut payload: Payload) -> Payload {
+	if payload.clip.text.is_some()
+		&& let Some(bytes) = payload.bytes("UTF8_STRING")
+	{
+		payload
+			.flavors
+			.retain(|(mime, _)| !EXCEED_TEXT.contains(&mime.as_ref()));
+		payload
+			.flavors
+			.splice(0..0, EXCEED_TEXT.map(|mime| (mime.into(), Arc::clone(&bytes))));
+	}
+	payload
+}
+
+fn exceed_text(offered: &[String], fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+	let advertised = |mime: &str| offered.iter().any(|name| name == mime);
+	if !offered.is_empty() && !EXCEED_TEXT.iter().any(|mime| advertised(mime)) {
+		return None;
+	}
+	// Bridges can omit TARGETS, list only STRING, or refuse a listed
+	// target. Probe UTF8_STRING first, then listed Unicode targets, then
+	// the common unlisted conversions. Never publish guessed types.
+	let listed = EXCEED_TEXT
+		.into_iter()
+		.skip(1)
+		.filter(|mime| advertised(mime));
+	let probes =
+		["text/plain;charset=utf-8", "text/plain;charset=UTF-8", "text/plain", "TEXT", "STRING"]
+			.into_iter()
+			.filter(|mime| !advertised(mime));
+	std::iter::once("UTF8_STRING")
+		.chain(listed)
+		.chain(probes)
+		.find_map(|mime| {
+			let mut text = String::from_utf8(fetch(mime)?).ok()?;
+			text.truncate(text.trim_end_matches('\0').len());
+			if text.contains("\r\n") {
+				text = text.replace("\r\n", "\n");
+			}
+			Some(text)
+		})
+}
+
 impl Fetch for Converted {
+	fn read_text(
+		&self,
+		offered: &[String],
+		fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+	) -> Option<String> {
+		if super::CENTOS7_CORE {
+			exceed_text(offered, fetch)
+		} else {
+			payload::preferred_text(offered, fetch)
+		}
+	}
+
 	fn offered(&self) -> Vec<String> {
 		self
 			.offered
@@ -1854,6 +1954,45 @@ mod tests {
 		assert_eq!(first, 0..CHUNK);
 		assert_eq!(second, CHUNK..len);
 		assert!(slice_at(len, second.end, limit).is_empty(), "an empty chunk ends the transfer");
+	}
+
+	#[test]
+	fn exceed_prefers_unicode_and_preserves_lone_carriage_returns() {
+		let offered = ["STRING".into(), "text/plain;charset=UTF-8".into()];
+		assert_eq!(
+			exceed_text(&offered, &|mime| {
+				assert_eq!(mime, "UTF8_STRING");
+				Some("中文\r\nA\rB\0".as_bytes().to_vec())
+			})
+			.as_deref(),
+			Some("中文\nA\rB")
+		);
+		assert_eq!(
+			exceed_text(&offered, &|mime| match mime {
+				"UTF8_STRING" => Some(vec![0xff]),
+				"text/plain;charset=UTF-8" => Some("中文".as_bytes().to_vec()),
+				_ => None,
+			})
+			.as_deref(),
+			Some("中文")
+		);
+	}
+
+	#[test]
+	fn exceed_probes_missing_targets_without_guessing_binary_text() {
+		let legacy =
+			|mime: &str| (mime == "STRING").then(|| utf8(AtomEnum::STRING.into(), vec![0xc3, 0xa9]));
+		assert_eq!(exceed_text(&[], &legacy).as_deref(), Some("Ã©"));
+		assert_eq!(exceed_text(&["UTF8_STRING".into()], &legacy).as_deref(), Some("Ã©"));
+		assert_eq!(exceed_text(&["image/png".into()], &|_| panic!()), None);
+	}
+
+	#[test]
+	fn exceed_offers_utf8_aliases_without_changing_string_encoding() {
+		let payload = exceed_payload(Payload::text("中文é".into()));
+		assert_eq!(payload.flavors[0].0, "UTF8_STRING");
+		assert_eq!(&*payload.bytes("text/plain; charset=UTF-8").unwrap(), "中文é".as_bytes());
+		assert_eq!(to_latin1(&payload::text_of(&payload.bytes("STRING").unwrap())), b"??\xe9");
 	}
 
 	#[test]

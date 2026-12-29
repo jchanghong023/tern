@@ -9,11 +9,11 @@
 //! Only the daemon's own user reaches it. On Unix the socket is `0600` in a
 //! directory created `0700` (or a root-owned sticky one like `/tmp`), each
 //! connection's peer uid is checked as it is accepted (root passes: the
-//! network service's proxy), and a lock file beside the socket makes one
-//! daemon per socket. On Windows the pipe (`\\.\pipe\tern-<user>`) has a
-//! protected DACL granting the user's SID alone and refuses remote
-//! clients; its first instance is the lock (another daemon's makes
-//! creating one fail), and a client checks that the pipe's server runs as
+//! network service's proxy), and a lock beside the socket (beside the state
+//! for a movable runtime) keeps one owner. On Windows the pipe
+//! (`\\.\pipe\tern-<user>`) has a protected DACL granting the user's SID alone
+//! and refuses remote clients; its first instance is the lock (another daemon's
+//! makes creating one fail), and a client checks that the pipe's server runs as
 //! its own user before it says anything, since anyone could have created
 //! the name first.
 
@@ -31,6 +31,8 @@ use std::{
 };
 use std::{io, path::Path, sync::Arc};
 
+#[cfg(unix)]
+use stencil_os::{path::with_socket_path, user::Env};
 use tokio::sync::Notify;
 
 #[cfg(windows)]
@@ -54,7 +56,7 @@ pub(in crate::daemon) use pipe::Pipe as Stream;
 pub(in crate::daemon) fn connect(socket: &Path) -> io::Result<Stream> {
 	#[cfg(unix)]
 	{
-		let stream = Stream::connect(socket)?;
+		let stream = with_socket_path(socket, |path| Stream::connect(path))?;
 		widen(&stream);
 		Ok(stream)
 	}
@@ -303,11 +305,29 @@ fn widen(stream: &impl AsRawFd) {
 /// socket cannot be set up.
 #[cfg(unix)]
 pub(in crate::daemon) fn bind(socket: &Path) -> io::Result<Option<(Claim, Listener)>> {
+	bind_in(socket, Env::current())
+}
+
+#[cfg(unix)]
+fn bind_in(socket: &Path, env: Env<'_>) -> io::Result<Option<(Claim, Listener)>> {
 	let _span = tracing::debug_span!("daemon_bind", path = %socket.display()).entered();
 	if let Some(dir) = socket.parent().filter(|d| !d.is_empty()) {
 		prepare_dir(dir)?;
 	}
-	let lock = File::create(lock_path(socket))?;
+	let lock = if let Some(path) = super::state::persistent_lock_in(socket, env) {
+		use std::os::unix::fs::OpenOptionsExt as _;
+
+		if let Some(dir) = path.parent() {
+			prepare_dir(dir)?;
+		}
+		stencil_os::fs::private_files()
+			.write(true)
+			.create(true)
+			.custom_flags(libc::O_NOFOLLOW)
+			.open(path)?
+	} else {
+		File::create(beside_socket(socket))?
+	};
 	match lock.try_lock() {
 		Ok(()) => {},
 		Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
@@ -315,7 +335,7 @@ pub(in crate::daemon) fn bind(socket: &Path) -> io::Result<Option<(Claim, Listen
 	}
 	// Holding the lock, any socket file left is a dead daemon's.
 	let _ = std::fs::remove_file(socket);
-	let listener = UnixListener::bind(socket)?;
+	let listener = with_socket_path(socket, |path| UnixListener::bind(path))?;
 	let bound = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
 		.and_then(|()| std::fs::symlink_metadata(socket));
 	let file = match bound {
@@ -356,6 +376,58 @@ pub(in crate::daemon) fn descriptors(claim: &Claim, listener: &Listener) -> Opti
 	Some((bound.lock.as_raw_fd(), listener.socket.as_raw_fd()))
 }
 
+/// A long name's temporary directory descriptor is gone by handoff. Check
+/// the original lock's identity rather than resolving a recycled fd number.
+#[cfg(unix)]
+fn listens_on(
+	listener: &UnixListener,
+	socket: &Path,
+	lock: &File,
+	env: Env<'_>,
+) -> io::Result<bool> {
+	let persistent = super::state::persistent_lock_in(socket, env);
+	if let Some(expected) = &persistent {
+		check_owner(lock, expected)?;
+	}
+	let addr = listener.local_addr()?;
+	let Some(path) = addr.as_pathname() else {
+		return Ok(false);
+	};
+	if path == socket {
+		return Ok(true);
+	}
+	#[cfg(target_os = "linux")]
+	if socket.as_os_str().len() >= 108
+		&& path.file_name() == socket.file_name()
+		&& let Some(dir) = path.parent()
+		&& dir.parent() == Some(Path::new("/proc/self/fd"))
+		&& dir
+			.file_name()
+			.and_then(|fd| fd.to_str())
+			.is_some_and(|fd| fd.parse::<u32>().is_ok())
+	{
+		if persistent.is_some() {
+			return Ok(true);
+		}
+		let held = lock.metadata()?;
+		let expected = std::fs::metadata(beside_socket(socket))?;
+		return Ok((held.dev(), held.ino()) == (expected.dev(), expected.ino()));
+	}
+	Ok(false)
+}
+
+/// Both an exec and a successor must retain the same exclusive description,
+/// not a lock from a different host or an earlier socket-local layout.
+#[cfg(unix)]
+pub(super) fn check_owner(lock: &File, expected: &Path) -> io::Result<()> {
+	let held = lock.metadata()?;
+	let owner = std::fs::symlink_metadata(expected)?;
+	if !held.is_file() || (held.dev(), held.ino()) != (owner.dev(), owner.ino()) {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "wrong daemon state lock"));
+	}
+	lock.try_lock().map_err(io::Error::from)
+}
+
 /// Claims `socket` again from the lock file `lock` and listening socket
 /// `listener` an image of this daemon before the `exec` that started this
 /// one held ([`descriptors`]); they close on `exec` again.
@@ -379,7 +451,7 @@ pub(in crate::daemon) fn adopt(
 	// SAFETY: both are open (checked above) and nothing else in this image
 	// owns them: the image before `exec` handed them over, by number.
 	let (lock, listener) = unsafe { (File::from_raw_fd(lock), UnixListener::from_raw_fd(listener)) };
-	if listener.local_addr()?.as_pathname() != Some(socket) {
+	if !listens_on(&listener, socket, &lock, Env::current())? {
 		return Err(io::Error::new(
 			io::ErrorKind::InvalidInput,
 			stencil_i18n::tr!("daemon.transport.handed_socket_listens_elsewhere",).into_owned(),
@@ -398,11 +470,24 @@ pub(in crate::daemon) fn adopt(
 /// socket stops answering.
 #[cfg(unix)]
 pub(in crate::daemon) fn released(socket: &Path) -> bool {
-	// No lock file: no daemon ever claimed the socket.
-	let Ok(lock) = File::open(lock_path(socket)) else {
-		return true;
-	};
-	!matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+	released_in(socket, Env::current())
+}
+
+#[cfg(unix)]
+fn released_in(socket: &Path, env: Env<'_>) -> bool {
+	// NFS requires a writable descriptor for an exclusive lock. A failed
+	// probe of persistent state is not evidence that its writer is gone.
+	let owner = super::state::persistent_lock_in(socket, env);
+	let persistent = owner.is_some();
+	let path = owner.unwrap_or_else(|| beside_socket(socket));
+	match File::options().write(true).open(path) {
+		Ok(lock) => match lock.try_lock() {
+			Ok(()) => true,
+			Err(std::fs::TryLockError::WouldBlock) => false,
+			Err(std::fs::TryLockError::Error(_)) => !persistent,
+		},
+		Err(error) => !persistent || error.kind() == io::ErrorKind::NotFound,
+	}
 }
 
 /// Whether no daemon holds `socket` any more: the pipe's first instance is
@@ -415,6 +500,11 @@ pub(in crate::daemon) const fn released(_socket: &Path) -> bool {
 /// The lock file guarding `socket`.
 #[cfg(unix)]
 pub(in crate::daemon) fn lock_path(socket: &Path) -> PathBuf {
+	super::state::persistent_lock_in(socket, Env::current()).unwrap_or_else(|| beside_socket(socket))
+}
+
+#[cfg(unix)]
+fn beside_socket(socket: &Path) -> PathBuf {
 	let mut name = socket.as_os_str().to_owned();
 	name.push(".lock");
 	PathBuf::from(name)
@@ -606,6 +696,74 @@ mod tests {
 		std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
 		assert_eq!(prepare_dir(&open).expect_err("unsafe").kind(), io::ErrorKind::PermissionDenied);
 		assert!(bind(&open.join("daemon.sock")).is_err());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn centos7_runtime_switch_waits_for_the_state_owner() {
+		let tmp = tempfile::tempdir().expect("tmp");
+		let root = tmp.path().join("profile".repeat(18));
+		let runtime = |dir: PathBuf| {
+			let root = &root;
+			move |key: &str| match key {
+				"TERN_CENTOS7_ROOT" => Some(root.as_os_str().to_owned()),
+				"TERN_CENTOS7_RUNTIME" => Some(dir.as_os_str().to_owned()),
+				_ => None,
+			}
+		};
+		let shm = runtime(tmp.path().join("shm/run/a"));
+		let disk = runtime(root.join("hosts/a/volatile/run/a"));
+		let other = runtime(tmp.path().join("shm/run/b"));
+		let (shm, disk, other) = (Env::new(&shm), Env::new(&disk), Env::new(&other));
+		let socket = |env| crate::daemon::default_socket_path_in(env).expect("default");
+		let (a, fallback, b) = (socket(shm), socket(disk), socket(other));
+		let (claim, listener) = bind_in(&a, shm).expect("bind").expect("free");
+		let owner = root.join("hosts/a/daemon.lock");
+		let meta = owner.metadata().expect("persistent lock");
+		assert_eq!(meta.mode() & 0o777, 0o600);
+		let lock = &claim.bound.as_ref().expect("bound").lock;
+		assert!(listens_on(&listener.socket, &a, lock, shm).expect("handoff"));
+		assert!(!released_in(&fallback, disk));
+		assert!(bind_in(&fallback, disk).expect("contended").is_none());
+		let (_other, _) = bind_in(&b, other).expect("bind").expect("other host");
+		let custom = a.with_file_name("custom.sock");
+		let (custom_claim, _) = bind_in(&custom, shm).expect("bind").expect("custom");
+		assert!(beside_socket(&custom).is_file());
+		let wrong = &custom_claim.bound.as_ref().expect("custom").lock;
+		assert!(listens_on(&listener.socket, &a, wrong, shm).is_err());
+		drop(listener);
+		assert!(!released_in(&fallback, disk), "still saving");
+		drop(claim);
+		assert!(released_in(&fallback, disk));
+		let (claim, listener) = bind_in(&fallback, disk)
+			.expect("bind long path")
+			.expect("free");
+		assert_eq!(owner.metadata().expect("retained").ino(), meta.ino());
+		let lock = &claim.bound.as_ref().expect("bound").lock;
+		assert!(listens_on(&listener.socket, &fallback, lock, disk).expect("long handoff"));
+		assert!(bind_in(&a, shm).expect("recovered shm").is_none());
+		assert!(!released_in(&a, shm));
+		drop(claim);
+		assert!(released_in(&a, shm));
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn long_socket_paths_keep_the_original_lock_and_directory() {
+		let tmp = tempfile::tempdir().expect("tmp");
+		let root = tmp.path().join("profile".repeat(18));
+		let socket = root.join("a/daemon.sock");
+		let other = root.join("b/daemon.sock");
+		let (claim, listener) = bind(&socket).expect("bind").expect("free");
+		let (other_claim, _) = bind(&other).expect("bind").expect("free");
+		let lock = &claim.bound.as_ref().expect("bound").lock;
+		assert!(listens_on(&listener.socket, &socket, lock, Env::current()).expect("handoff"));
+		assert!(!listens_on(&listener.socket, &other, lock, Env::current()).expect("different host"));
+		assert!(bind(&socket).expect("locked").is_none());
+		let _client = connect(&socket).expect("connect");
+		drop(other_claim);
+		drop(claim);
+		assert!(!socket.exists());
 	}
 
 	#[test]

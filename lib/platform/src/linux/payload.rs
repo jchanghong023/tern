@@ -180,6 +180,23 @@ pub trait Fetch: Send + Sync {
 	/// The bytes of offered media type `mime`; `None` when they cannot be
 	/// read.
 	fn fetch(&self, mime: &str) -> Option<Vec<u8>>;
+	/// Negotiate plain text through the caller's (possibly memoized) fetch.
+	fn read_text(
+		&self,
+		offered: &[String],
+		fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+	) -> Option<String> {
+		preferred_text(offered, fetch)
+	}
+}
+
+/// Standard Linux text negotiation.
+pub fn preferred_text(
+	offered: &[String],
+	fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<String> {
+	let mime = preferred(offered.iter().map(String::as_str), &TEXT)?;
+	fetch(mime).map(|bytes| text_of(&bytes))
 }
 
 /// Another client's selection, reusing successful transfers. A paste can
@@ -205,6 +222,14 @@ impl<F: Fetch> Memo<F> {
 impl<F: Fetch> Fetch for Memo<F> {
 	fn offered(&self) -> Vec<String> {
 		self.inner.offered()
+	}
+
+	fn read_text(
+		&self,
+		offered: &[String],
+		fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+	) -> Option<String> {
+		self.inner.read_text(offered, fetch)
 	}
 
 	fn fetch(&self, mime: &str) -> Option<Vec<u8>> {
@@ -237,11 +262,7 @@ impl Clipboard for Selection {
 		match self {
 			Self::Empty => None,
 			Self::Served(payload) => payload.clip.text.clone(),
-			Self::Remote(remote) => {
-				let offered = remote.offered();
-				let mime = preferred(offered.iter().map(String::as_str), &TEXT)?;
-				remote.fetch(mime).map(|bytes| text_of(&bytes))
-			},
+			Self::Remote(remote) => remote.read_text(&remote.offered(), &|mime| remote.fetch(mime)),
 		}
 	}
 
@@ -290,25 +311,18 @@ impl Selection {
 				clip
 			},
 			Self::Served(payload) => ClipboardData { image: None, ..payload.clip.clone() },
-			Self::Remote(remote) => {
-				let offered = remote.offered();
-				clipboard_of(offered.iter().map(String::as_str), |mime| remote.fetch(mime), decode)
-			},
+			Self::Remote(remote) => clipboard_of(&**remote, decode),
 		}
 	}
 }
 
-/// Clipboard contents from its flavors: `fetch` reads the bytes of a media
-/// type the owner offers, `offered` lists them. The image is fetched and
-/// decoded only when `decode`
-/// ([`Clipboard::data_undecoded`](crate::Clipboard::data_undecoded)).
-pub fn clipboard_of<'a>(
-	offered: impl IntoIterator<Item = &'a str> + Clone,
-	mut fetch: impl FnMut(&'a str) -> Option<Vec<u8>>,
-	decode: bool,
-) -> ClipboardData {
-	let mut read = |wanted: &[&str]| preferred(offered.clone(), wanted).and_then(&mut fetch);
-	let text = read(&TEXT).map(|b| text_of(&b));
+/// Fetch and decode the image only when `decode`.
+fn clipboard_of(remote: &dyn Fetch, decode: bool) -> ClipboardData {
+	let offered = remote.offered();
+	let fetch = |mime: &str| remote.fetch(mime);
+	let text = remote.read_text(&offered, &fetch);
+	let read =
+		|wanted: &[&str]| preferred(offered.iter().map(String::as_str), wanted).and_then(fetch);
 	let html = read(&[HTML]).map(|b| text_of(&b));
 	let files = read(&[URI_LIST]).map_or_default(|list| parse_uris(&text_of(&list)).0);
 	// Copied files carry their icon: it is not a pasted image.
@@ -514,18 +528,14 @@ mod tests {
 
 	#[test]
 	fn reading_prefers_the_first_wanted_type_the_owner_offers() {
-		let offered = ["STRING", "text/uri-list", "UTF8_STRING"];
-		let mut asked = Vec::new();
-		let clip = clipboard_of(
-			offered,
-			|mime| {
-				asked.push(mime);
-				Some(mime.as_bytes().to_vec())
-			},
-			true,
-		);
+		let (owner, selection) = remote(&["STRING", "text/uri-list", "UTF8_STRING"]);
+		let clip = selection.data();
 		assert_eq!(clip.text.as_deref(), Some("UTF8_STRING"), "UTF-8 text before Latin-1");
-		assert_eq!(asked, ["UTF8_STRING", "text/uri-list"], "only offered types are read");
+		assert_eq!(
+			*owner.asked.lock(),
+			["UTF8_STRING", "text/uri-list"],
+			"only offered types are read"
+		);
 	}
 
 	#[test]

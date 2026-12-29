@@ -635,6 +635,49 @@ fn a_check_does_nothing_unless_tern_manages_omp() {
 	assert!(!root.dir().exists(), "no folder for a user who never asked");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn centos7_prune_and_stop_leave_other_hosts_and_shared_versions_alone() {
+	let tmp = tempfile::tempdir().expect("shared installation");
+	for tool in TOOLS {
+		let locate = |run: &str| {
+			let vars = |key: &str| match key {
+				"TERN_CENTOS7_ROOT" => Some(tmp.path().as_os_str().to_owned()),
+				"TERN_CENTOS7_RUNTIME" => Some(run.into()),
+				_ => None,
+			};
+			Root::locate_in(tool, Env::new(&vars)).expect("host root")
+		};
+		let local = locate("/dev/shm/tern-1000/run/local");
+		let remote = locate("/dev/shm/tern-1000/run/remote");
+		let shared = tmp.path().join("runtime").join(tool.name).join("versions");
+		fs::create_dir_all(&shared).unwrap();
+		fs::write(shared.join("1.0.0"), "legacy").unwrap();
+		for (root, version) in [(&local, "2.0.0"), (&remote, "1.0.0")] {
+			root.update(|state| state.managed = true).unwrap();
+			fs::create_dir_all(root.versions()).unwrap();
+			let entry = root.entry(version);
+			match tool.kind {
+				Kind::Command(_) => fs::write(entry, version).unwrap(),
+				Kind::Engine(_) => {
+					fs::create_dir(&entry).unwrap();
+					fs::write(entry.join("VERSION"), version).unwrap();
+				},
+			}
+			switch(root, version, &|_| false).unwrap();
+		}
+		prune(&local, 0, Some("2.0.0"), &|_| false);
+		assert!(remote.entry("1.0.0").exists());
+		assert!(local.current().exists());
+		stop(&local, NOWHERE).unwrap();
+		assert!(!local.entry("2.0.0").exists());
+		assert!(!local.load().managed);
+		assert!(remote.load().managed);
+		assert_eq!(fs::canonicalize(remote.current()).unwrap(), remote.entry("1.0.0"));
+		assert_eq!(fs::read(shared.join("1.0.0")).unwrap(), b"legacy");
+	}
+}
+
 #[test]
 fn pruning_keeps_the_newest_the_current_and_the_running() {
 	let tmp = tempfile::tempdir().expect("tmp");

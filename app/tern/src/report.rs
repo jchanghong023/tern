@@ -219,7 +219,7 @@ pub fn sends() -> bool {
 
 /// The reports' folder (`None` without a logs folder).
 pub fn folder() -> Option<PathBuf> {
-	stencil_trace::log_dir().map(|dir| dir.join(DIR))
+	stencil_trace::crash::log_dir().map(|dir| dir.join(DIR))
 }
 
 /// Saves `draft` in a folder of its own and, where this build sends

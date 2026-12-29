@@ -4527,8 +4527,11 @@ impl Daemon {
 			.iter()
 			.map(String::as_str)
 			.collect();
+		let base_env = stencil_login::env::pane(&program, &argv);
+		#[cfg(target_os = "linux")]
+		let base_env = profile::pane_environment(base_env);
 		let base_env = match (
-			stencil_login::env::pane(&program, &argv),
+			base_env,
 			session_env.filter(|_| identity.acting().method == super::identity::Method::Local),
 		) {
 			(Some(base), Some(snapshot)) => {

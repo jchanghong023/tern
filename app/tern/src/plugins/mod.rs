@@ -131,6 +131,7 @@ pub(crate) fn overridden() -> bool {
 /// Where this machine's plugin packages live; `None` without a config
 /// directory.
 ///
+/// `<root>/plugins` in a shared CentOS installation, otherwise
 /// `<config>/plugins`, on iOS and Android `<home>/Documents/Plugins` (on iOS
 /// the Files app's "On My iPhone/iPad › Tern › Plugins").
 #[cfg(native)]
@@ -143,10 +144,19 @@ pub fn dir() -> Option<PathBuf> {
 	if let Some(Override { plugins, .. }) = overridden {
 		return Some(plugins);
 	}
+	package_dir(stencil_os::user::Env::current())
+}
+
+#[cfg(native)]
+fn package_dir(env: stencil_os::user::Env<'_>) -> Option<PathBuf> {
+	#[cfg(target_os = "linux")]
+	if let Some(root) = env.path("TERN_CENTOS7_ROOT") {
+		return Some(root.join("plugins"));
+	}
 	if cfg!(not(hosts)) {
 		return stencil_os::user::home().map(|home| home.join("Documents").join("Plugins"));
 	}
-	crate::settings::config_dir().map(|dir| dir.join("plugins"))
+	crate::settings::config_dir_in(env).map(|dir| dir.join("plugins"))
 }
 
 /// The plugins directory and the root of their data directories

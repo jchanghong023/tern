@@ -1941,6 +1941,8 @@ impl Session {
 			.map(String::as_str)
 			.collect();
 		let base_env = stencil_login::env::pane(program, &args);
+		#[cfg(target_os = "linux")]
+		let base_env = profile::pane_environment(base_env);
 		// Tern's omp, once installed, is the `omp` every pane runs.
 		#[cfg(hosts)]
 		crate::managed::pane_path(&mut env, base_env.as_deref());

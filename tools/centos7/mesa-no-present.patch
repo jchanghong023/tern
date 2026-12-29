@@ -104,7 +104,7 @@
     blake3_hash                                  dri3_modifier_hash;
  
     xcb_present_event_t                          event_id;
-@@ -1470,6 +1517,756 @@
+@@ -1470,6 +1517,770 @@
     return x11_swapchain_result(chain, VK_SUCCESS);
  }
  #endif
@@ -418,7 +418,7 @@
 +#define X11_SW_DIFF_COLS 16
 +#define X11_SW_DIFF_ROWS 8
 +#define X11_SW_SCROLL_PROBES 24
-+#define X11_SW_SCROLL_MAX 128
++#define X11_SW_SCROLL_MAX 512
 +#define X11_SW_REQUEST_COST 256
 +
 +struct x11_sw_scroll {
@@ -439,7 +439,9 @@
 +                   size_t pitch, int x_step)
 +{
 +   int width = chain->extent.width, height = chain->extent.height;
-+   const int step = MIN2(height / 3, X11_SW_SCROLL_MAX);
++   /* Batched log output can advance many text lines between presents.
++    * Search up to half a frame while bounding stack use and probe work. */
++   const int step = MIN2(height / 2, X11_SW_SCROLL_MAX);
 +   const int y_pad = DIV_ROUND_UP(height, X11_SW_SCROLL_PROBES);
 +   const size_t prev_pitch = (size_t)width * 4;
 +   struct x11_sw_scroll_vote votes[2 * X11_SW_SCROLL_MAX + 1] = { 0 };
@@ -457,7 +459,9 @@
 +
 +         for (int dy = MAX2(-step, y - height + 1);
 +              dy <= MIN2(step, y); dy++) {
-+            if (!dy || memcmp(row, prev + (y - dy) * prev_pitch, span * 4))
++            const uint8_t *candidate = prev + (y - dy) * prev_pitch;
++            if (!dy || memcmp(row, candidate, 4) ||
++                memcmp(row, candidate, span * 4))
 +               continue;
 +
 +            struct x11_sw_scroll_vote *vote = &votes[dy + X11_SW_SCROLL_MAX];
@@ -517,7 +521,7 @@
 +
 +/* Cover every mismatch with at most one tight box per grid cell instead of
 + * collapsing fragmented changes into a single large box. When proposing a
-+ * move, compare every row against the exact old pixels that would occupy it.
++ * move, compare against the exact old pixels that would occupy each cell.
 + * Outside the copy destination (including newly exposed rows and fixed UI),
 + * the reference is still the old pixel at that coordinate. Never use the
 + * region hint to limit these comparisons. */
@@ -540,7 +544,11 @@
 +   for (int top = 0; top < height; top += y_step) {
 +      int bottom = MIN2(top + y_step, height);
 +      xcb_rectangle_t cells[X11_SW_DIFF_COLS] = { 0 };
-+      for (int y = top; y < bottom; y++) {
++      /* Visit both ends first. Once a box covers the entire cell, no
++       * interior pixel can change its upload, even for a proposed move. */
++      int complete = 0;
++      for (int i = 0; i < bottom - top && complete < cols; i++) {
++         int y = (i & 1) ? bottom - 1 - i / 2 : top + i / 2;
 +         const uint8_t *row = pixels + y * pitch;
 +         const uint8_t *prev_row = chain->sw_previous + y * prev_pitch;
 +         const uint8_t *moved_row = y >= scroll.dst.y && y < move_bottom
@@ -550,6 +558,9 @@
 +
 +         for (int col = 0, left = 0; col < cols; col++, left += x_step) {
 +            int right = MIN2(left + x_step, width);
++            xcb_rectangle_t *cell = &cells[col];
++            if (cell->width == right - left && cell->height == bottom - top)
++               continue;
 +            /* Both horizontal edges of the move align to the grid. */
 +            const uint8_t *prev = left >= scroll.dst.x && left < move_right
 +               ? moved_row : prev_row;
@@ -568,15 +579,18 @@
 +            while (!memcmp(row + (last - 1) * 4, prev + (last - 1) * 4, 4))
 +               last--;
 +
-+            xcb_rectangle_t *cell = &cells[col];
 +            if (!cell->width) {
 +               *cell = (xcb_rectangle_t) { first, y, last - first, 1 };
 +            } else {
 +               int x = MIN2(first, cell->x);
 +               cell->width = MAX2(last, cell->x + cell->width) - x;
 +               cell->x = x;
-+               cell->height = y - cell->y + 1;
++               int last_y = MAX2(y + 1, cell->y + cell->height);
++               cell->y = MIN2(y, cell->y);
++               cell->height = last_y - cell->y;
 +            }
++            if (cell->width == right - left && cell->height == bottom - top)
++               complete++;
 +         }
 +      }
 +
@@ -861,7 +875,7 @@
  /**
   * Send image to X server unaccelerated (software drivers).
   */
-@@ -1478,23 +2275,41 @@
+@@ -1478,23 +2289,41 @@
  {
     assert(!chain->base.image_info.explicit_sync);
     struct x11_image *image = &chain->images[image_index];
@@ -909,7 +923,7 @@
              cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
                                     chain->window, chain->gc,
                                     rect.width,
-@@ -1507,7 +2322,10 @@
+@@ -1507,7 +2336,10 @@
              data += stride_b;
           }
        }
@@ -921,7 +935,7 @@
        cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
                               chain->window,
                               chain->gc,
-@@ -1518,11 +2336,15 @@
+@@ -1518,11 +2350,15 @@
                               image->base.cpu_map);
        xcb_discard_reply(chain->conn, cookie.sequence);
     } else {
@@ -938,7 +952,7 @@
           cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
                                  chain->window,
                                  chain->gc,
-@@ -1537,26 +2359,45 @@
+@@ -1537,26 +2373,45 @@
        }
     }
  
@@ -1000,7 +1014,7 @@
     return result;
  }
  
-@@ -1809,9 +2650,13 @@
+@@ -1809,9 +2664,13 @@
     if (status < 0)
        return status;
  
@@ -1017,7 +1031,7 @@
        xcb_rectangle_t *rects = chain->images[image_index].rects;
  
        update_area = chain->images[image_index].update_region;
-@@ -1932,6 +2777,24 @@
+@@ -1932,6 +2791,24 @@
     return 0;
  }
  
@@ -1042,7 +1056,7 @@
  /**
   * Presentation thread.
   *
-@@ -1956,13 +2819,43 @@
+@@ -1956,13 +2833,43 @@
     u_thread_setname("WSI swapchain queue");
  
     uint64_t target_msc = 0;
@@ -1088,7 +1102,7 @@
        }
  
        /* The status can change underneath us if the swapchain is destroyed
-@@ -1988,6 +2881,14 @@
+@@ -1988,6 +2895,14 @@
           }
        }
  
@@ -1103,7 +1117,7 @@
        mtx_lock(&chain->thread_state_lock);
  
        /* In IMMEDIATE and MAILBOX modes, there is a risk that we have exhausted the presentation queue,
-@@ -2028,6 +2929,9 @@
+@@ -2028,6 +2943,9 @@
        mtx_unlock(&chain->thread_state_lock);
     }
  
@@ -1113,7 +1127,7 @@
     mtx_lock(&chain->thread_state_lock);
     x11_swapchain_result(chain, result);
     if (!chain->base.image_info.explicit_sync)
-@@ -2414,7 +3318,14 @@
+@@ -2414,7 +3332,14 @@
     /* Push a UINT32_MAX to wake up the manager */
     wsi_queue_push(&chain->present_queue, UINT32_MAX);
     thrd_join(chain->queue_manager, NULL);
@@ -1129,7 +1143,7 @@
  
     if (!chain->base.image_info.explicit_sync)
        wsi_queue_destroy(&chain->acquire_queue);
-@@ -2423,12 +3334,14 @@
+@@ -2423,12 +3348,14 @@
     for (uint32_t i = 0; i < chain->base.image_count; i++)
        x11_image_finish(chain, pAllocator, &chain->images[i]);
  #ifdef HAVE_X11_DRM
@@ -1150,7 +1164,7 @@
  #endif
     mtx_destroy(&chain->present_progress_mutex);
     u_cnd_monotonic_destroy(&chain->present_progress_cond);
-@@ -2547,7 +3460,11 @@
+@@ -2547,7 +3474,11 @@
     struct wsi_x11_connection *wsi_conn =
        wsi_x11_get_connection(wsi_device, conn);
     if (!wsi_conn)
@@ -1163,7 +1177,7 @@
  
     /* Get number of images in our swapchain. This count depends on:
      * - requested minimal image count
-@@ -2618,13 +3535,15 @@
+@@ -2618,13 +3549,15 @@
  
     uint32_t present_caps = 0;
  #ifdef HAVE_X11_DRM
@@ -1186,7 +1200,7 @@
     }
  #endif
  
-@@ -2700,6 +3619,12 @@
+@@ -2700,6 +3633,12 @@
     chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
     chain->has_mit_shm = wsi_conn->has_mit_shm;
     chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
@@ -1199,7 +1213,7 @@
  
     /* When images in the swapchain don't fit the window, X can still present them, but it won't
      * happen by flip, only by copy. So this is a suboptimal copy, because if the client would change
-@@ -2729,26 +3654,28 @@
+@@ -2729,26 +3668,28 @@
      */
     chain->copy_is_suboptimal = false;
  #ifdef HAVE_X11_DRM
@@ -1247,7 +1261,7 @@
  #endif
     /* Create the graphics context. */
     chain->gc = xcb_generate_id(chain->conn);
-@@ -2799,17 +3726,35 @@
+@@ -2799,17 +3740,35 @@
     if (ret != thrd_success)
        goto fail_init_fifo_queue;
  
@@ -1287,7 +1301,7 @@
     *swapchain_out = &chain->base;
  
     return VK_SUCCESS;
-@@ -2827,10 +3772,13 @@
+@@ -2827,10 +3786,13 @@
  fail_init_images:
     for (uint32_t j = 0; j < image; j++)
        x11_image_finish(chain, pAllocator, &chain->images[j]);

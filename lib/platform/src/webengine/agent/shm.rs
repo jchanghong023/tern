@@ -413,6 +413,9 @@ struct PlatformHandles {
 	ctl_path:          String,
 	#[cfg(unix)]
 	sock_path:         String,
+	// Pins the /proc/<pid>/fd alias until the listener and its name are gone.
+	#[cfg(target_os = "linux")]
+	_socket_dir:       Option<std::fs::File>,
 	#[cfg(unix)]
 	listen_fd:         parking_lot::Mutex<libc::c_int>,
 	#[cfg(unix)]
@@ -1456,10 +1459,25 @@ fn create_platform(
 			.to_string_lossy()
 			.into_owned();
 		let fb_prefix = shm_dir.join(&tag).to_string_lossy().into_owned();
+		// SAFETY: an all-zero sockaddr_un is valid before filling its fields.
+		let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
 		let sock_path = sock_dir
 			.join(format!("{tag}.s"))
 			.to_string_lossy()
 			.into_owned();
+		// A persistent fallback can exceed sun_path. ABHost connects after
+		// exec, so refer to the parent's open directory, not /proc/self/fd.
+		// No fd is inherited and the actual files stay in the private tree.
+		#[cfg(target_os = "linux")]
+		let (sock_path, socket_dir) = if sock_path.len() >= addr.sun_path.len() {
+			use std::os::fd::AsRawFd;
+
+			let dir = std::fs::File::open(sock_dir)
+				.map_err(|e| format!("shm: cannot open wake socket directory: {e}"))?;
+			(format!("/proc/{pid}/fd/{}/{tag}.s", dir.as_raw_fd()), Some(dir))
+		} else {
+			(sock_path, None)
+		};
 
 		let ctl_c = std::ffi::CString::new(ctl_path.as_str())
 			.map_err(|_| String::from("shm: invalid control path"))?;
@@ -1523,7 +1541,6 @@ fn create_platform(
 		}
 		// SAFETY: setting CLOEXEC on listening socket.
 		unsafe { libc::fcntl(listen_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-		let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
 		addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
 		let path_bytes = sock_path.as_bytes();
 		if path_bytes.len() >= addr.sun_path.len() {
@@ -1592,6 +1609,8 @@ fn create_platform(
 			ctl_fd,
 			ctl_path,
 			sock_path,
+			#[cfg(target_os = "linux")]
+			_socket_dir: socket_dir,
 			listen_fd: parking_lot::Mutex::new(listen_fd),
 			peer_fd: std::sync::atomic::AtomicI32::new(-1),
 			self_pipe,
@@ -1703,6 +1722,28 @@ fn is_writable(dir: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn long_private_socket_survives_host_exec_and_unlinks_on_drop() {
+		let root = tempfile::tempdir().unwrap();
+		let dir = root.path().join("shared profile ".repeat(10));
+		std::fs::create_dir(&dir).unwrap();
+		let pid = std::process::id();
+		let (_, handles) = create_platform(pid, 1, Some(&dir)).unwrap();
+		let socket = dir.join(format!("abshm-{pid}-1.s"));
+		assert!(socket.exists());
+		assert!(
+			std::process::Command::new("/bin/sh")
+				.args(["-c", "test -S \"$1\"", "host", &handles.sock_path])
+				.status()
+				.unwrap()
+				.success()
+		);
+		std::os::unix::net::UnixStream::connect(&handles.sock_path).unwrap();
+		drop(handles);
+		assert!(!socket.exists());
+	}
 
 	#[test]
 	fn input_and_text_rings_round_trip_and_wrap() {

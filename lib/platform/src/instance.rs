@@ -248,6 +248,7 @@ mod imp {
 	};
 
 	use parking_lot::Mutex;
+	use stencil_os::path::with_socket_path;
 	use stencil_thread::{Builder, Qos};
 
 	use super::{Forwarded, Pending, STARTING, TAKEN, decode, deliver, encode};
@@ -401,7 +402,7 @@ mod imp {
 	/// ([`launch_opens`](crate::mac::associations::launch_opens), which
 	/// returns at once for unbundled processes).
 	pub(super) fn forward(path: &Path, launch: &Forwarded) -> Handover {
-		let Ok(mut stream) = UnixStream::connect(path) else {
+		let Ok(mut stream) = with_socket_path(path, |addr| UnixStream::connect(addr)) else {
 			return Handover::Absent;
 		};
 		#[cfg(unix)]
@@ -593,7 +594,7 @@ mod imp {
 	/// its own. Whether it listens; the lock is let go when it does not.
 	fn listen(path: &Path, lock: Option<File>) -> bool {
 		let _ = std::fs::remove_file(path);
-		let listener = match UnixListener::bind(path) {
+		let listener = match with_socket_path(path, |addr| UnixListener::bind(addr)) {
 			Ok(listener) => listener,
 			Err(error) => {
 				tracing::warn!(error = %error, "cannot bind the instance socket");
@@ -683,6 +684,35 @@ mod tests {
 		assert!(!second.join().expect("claim"), "the second launch exits");
 	}
 
+	/// Run the real claims in their own process so the runtime directory,
+	/// listener thread and lifetime lock are confined to this test.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn launches_hand_over_in_a_deep_private_runtime_directory() {
+		use std::os::unix::fs::FileTypeExt as _;
+
+		let tmp = tempfile::tempdir().expect("tmp");
+		let dir = tmp
+			.path()
+			.canonicalize()
+			.expect("absolute tmp")
+			.join("x".repeat(120));
+		stencil_os::fs::private_dirs().create(&dir).expect("mkdir");
+		let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+			.env("XDG_RUNTIME_DIR", &dir)
+			.arg("instance::tests::the_second_claim_forwards_to_the_first")
+			.status()
+			.expect("run claims");
+		assert!(status.success());
+		imp::private(&dir).expect("still private");
+		let socket = std::fs::read_dir(&dir)
+			.expect("runtime directory")
+			.map(|entry| entry.expect("entry"))
+			.find(|entry| entry.file_type().expect("type").is_socket())
+			.expect("instance socket");
+		assert!(socket.path().with_extension("lock").is_file());
+	}
+
 	/// The primary's answer decides which process shows a launch: taken, the
 	/// launch exits; turned down or unanswered past the wait, it runs on its
 	/// own, and the primary's late take fails.
@@ -696,7 +726,8 @@ mod tests {
 		let path =
 			std::env::temp_dir().join(format!("so.stencil.test-answer-{}.sock", std::process::id()));
 		let _ = std::fs::remove_file(&path);
-		let listener = UnixListener::bind(&path).expect("binds");
+		let listener =
+			stencil_os::path::with_socket_path(&path, |addr| UnixListener::bind(addr)).expect("binds");
 		let launch = Forwarded { args: vec![String::from("y")], cwd: PathBuf::from("/") };
 		let forwarding = || {
 			let (path, launch) = (path.clone(), launch.clone());

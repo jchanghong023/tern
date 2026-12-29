@@ -1226,13 +1226,17 @@ pub(super) fn restartable(line: &str) -> bool {
 /// where a pipe has no directory, `<pipe name>.state` in the state
 /// directory).
 pub(super) fn path(socket: &Path) -> Option<PathBuf> {
-	let own = super::default_socket_path_in(Env::current());
+	path_in(socket, Env::current())
+}
+
+fn path_in(socket: &Path, env: Env<'_>) -> Option<PathBuf> {
+	let own = super::default_socket_path_in(env);
 	if own.as_deref() == Some(socket) {
-		return state_dir().map(|dir| dir.join(FILE));
+		return state_dir_in(env).map(|dir| dir.join(FILE));
 	}
 	if cfg!(windows) {
 		let pipe = socket.file_name()?.to_string_lossy();
-		return state_dir().map(|dir| dir.join(format!("{pipe}.state")));
+		return state_dir_in(env).map(|dir| dir.join(format!("{pipe}.state")));
 	}
 	let mut name = socket.as_os_str().to_owned();
 	name.push(".state");
@@ -1241,16 +1245,45 @@ pub(super) fn path(socket: &Path) -> Option<PathBuf> {
 
 /// The user's state directory.
 ///
-/// The settings directory when
+/// The CentOS launcher's host directory when configured, otherwise
+/// the settings directory when
 /// `$TERN_CONFIG_DIR` relocates it, else the platform's state directory
 /// for Tern ([`Env::state_dir`]; it stays on this machine, unlike roaming
 /// settings on Windows).
 pub fn state_dir() -> Option<PathBuf> {
-	let env = Env::current();
-	if env.path(crate::settings::CONFIG_DIR_ENV).is_some() {
-		return crate::settings::config_dir_in(env);
+	state_dir_in(Env::current())
+}
+
+/// The default daemon's state outlives a switch between shared memory and
+/// the disk runtime. A custom socket still owns only its adjacent state.
+#[cfg(unix)]
+pub(super) fn persistent_lock_in(socket: &Path, env: Env<'_>) -> Option<PathBuf> {
+	#[cfg(target_os = "linux")]
+	{
+		env.path("TERN_CENTOS7_ROOT")?;
+		env.path("TERN_CENTOS7_RUNTIME")?;
+		if super::default_socket_path_in(env).as_deref() == Some(socket) {
+			return Some(state_dir_in(env)?.join("daemon.lock"));
+		}
 	}
-	env.state_dir("Tern")
+	#[cfg(not(target_os = "linux"))]
+	let _ = (socket, env);
+	None
+}
+
+fn state_dir_in(env: Env<'_>) -> Option<PathBuf> {
+	let legacy = || {
+		env.path(crate::settings::CONFIG_DIR_ENV)
+			.or_else(|| env.state_dir("Tern"))
+	};
+	// Only the basename survives a switch between shared memory and disk.
+	// Older launchers placed hosts beside settings and supplied no root.
+	#[cfg(target_os = "linux")]
+	if let Some(runtime) = env.path("TERN_CENTOS7_RUNTIME") {
+		let root = env.path("TERN_CENTOS7_ROOT").or_else(legacy)?;
+		return Some(root.join("hosts").join(runtime.file_name()?));
+	}
+	legacy()
 }
 
 /// Where a window with no daemon keeps its in-process file hub's hot-exit
@@ -1958,6 +1991,57 @@ mod tests {
 	use crate::daemon::identity::Identity;
 	fn words(words: &[&str]) -> Vec<String> {
 		words.iter().map(|&w| w.to_owned()).collect()
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn centos7_runtime_fallback_preserves_host_state() {
+		let paths = |runtime: &str| {
+			let lookup = |key: &str| match key {
+				"TERN_CENTOS7_ROOT" => Some("/shared/tern".into()),
+				"TERN_CONFIG_DIR" => Some("/shared/tern/config".into()),
+				"TERN_CENTOS7_RUNTIME" => Some(runtime.into()),
+				_ => None,
+			};
+			let env = Env::new(&lookup);
+			let socket = crate::daemon::socket_path_in(env).expect("socket");
+			let state = path_in(&socket, env).expect("manifest");
+			(state, persistent_lock_in(&socket, env).expect("owner lock"))
+		};
+		let (state, lock) = paths("/dev/shm/tern-1/run/a");
+		assert_eq!(state, Path::new("/shared/tern/hosts/a/daemon.state"));
+		assert_eq!(lock, Path::new("/shared/tern/hosts/a/daemon.lock"));
+		assert_eq!(paths("/shared/tern/hosts/a/volatile/run/a"), (state.clone(), lock.clone()));
+		let (other_state, other_lock) = paths("/dev/shm/tern-1/run/b");
+		assert_ne!(state, other_state);
+		assert_ne!(lock, other_lock);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn centos7_shared_settings_keep_sessions_and_sockets_local() {
+		let paths = |runtime: &str, socket: &str| {
+			let lookup = |key: &str| match key {
+				"TERN_CONFIG_DIR" => Some("/shared/profile".into()),
+				"TERN_CENTOS7_RUNTIME" => Some(runtime.into()),
+				"TERN_DAEMON_SOCKET" => Some(socket.into()),
+				"XDG_RUNTIME_DIR" => Some("/transient".into()),
+				_ => None,
+			};
+			let env = Env::new(&lookup);
+			assert_eq!(crate::settings::config_dir_in(env), Some("/shared/profile".into()));
+			let socket = crate::daemon::socket_path_in(env).expect("socket");
+			assert!(persistent_lock_in(&socket, env).is_none());
+			(path_in(&socket, env).expect("manifest"), socket)
+		};
+		let (state, socket) = paths("/dev/shm/tern-1-a", "");
+		assert_eq!(state, Path::new("/shared/profile/hosts/tern-1-a/daemon.state"));
+		assert_eq!(socket, Path::new("/dev/shm/tern-1-a/daemon.sock"));
+		let (other_state, other_socket) = paths("/dev/shm/tern-1-b", "");
+		assert_ne!(state, other_state);
+		assert_ne!(socket, other_socket);
+		assert_eq!(paths("/dev/shm/tern-1-a", "/custom.sock").0, Path::new("/custom.sock.state"));
+		assert_eq!(paths("", "").0, Path::new("/shared/profile/daemon.state"));
 	}
 
 	#[test]

@@ -19,7 +19,7 @@ use zbus::{Connection, Variant, connection::Builder};
 
 use crate::linux::{shared::Message, window::Win};
 
-const LIMIT: Duration = Duration::from_secs(2);
+const LIMIT: Duration = Duration::from_secs(if super::CENTOS7_CORE { 4 } else { 2 });
 const IBUS: &str = "org.freedesktop.IBus";
 const PATH: &str = "/org/freedesktop/IBus";
 

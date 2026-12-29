@@ -3,8 +3,8 @@
 //!
 //! `tern daemon` ([`main`]) listens on a Unix socket, or on Windows a named
 //! pipe (`\\.\pipe\tern-<user>`), that only its user may reach
-//! ([`socket_path`]; one daemon per user, guarded by a lock file beside the
-//! socket or by the pipe's first instance). The first window starts it
+//! ([`socket_path`]; one daemon per user, guarded by a lock file or by
+//! the pipe's first instance). The first window starts it
 //! detached when nothing answers ([`client::Client::launch`]); on macOS
 //! launchd does, as Tern's launch agent ([`AGENT`]), when Tern runs from its
 //! bundle: a process a window spawned would keep Tern in the Dock as
@@ -906,6 +906,10 @@ pub(crate) fn default_socket_path_in(env: Env<'_>) -> Option<PathBuf> {
 	if cfg!(windows) {
 		let user = env.var("USERNAME")?;
 		return Some(PathBuf::from(format!(r"\\.\pipe\tern-{}", user.display())));
+	}
+	#[cfg(target_os = "linux")]
+	if let Some(runtime) = env.path("TERN_CENTOS7_RUNTIME") {
+		return Some(runtime.join("daemon.sock"));
 	}
 	let dir = env
 		.runtime_dir("Tern")

@@ -12,7 +12,7 @@ lock=$base/rpms.lock
 locale_lock=$base/x11-locale.lock.tsv
 
 # Only the dependencies used by setup, the build and the offline bundle.
-packages=(binutils ca-certificates clang cmake cpio curl fonts-dejavu-core gcc jq libc6-dev
+packages=(binutils ca-certificates clang cmake cpio curl fonts-dejavu-core fonts-noto-cjk gcc jq libc6-dev
     make ninja-build patchelf pkg-config rpm2cpio unzip zstd)
 missing=()
 for package in "${packages[@]}"; do

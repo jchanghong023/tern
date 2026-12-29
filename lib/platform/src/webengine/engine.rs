@@ -758,14 +758,25 @@ pub fn proxied_name(store: WebStore<'_>, proxy: WebProxy<'_>) -> Option<String> 
 	}
 }
 
-/// The data and cache directories of the store kept in `dir`
-/// ([`store_dir`]): `WebKit/<dir>` under the app's state and cache
-/// directories.
+/// The packaged Linux browser has a persistent root per machine, independent
+/// of whether its cache and IPC files are on shared memory or disk.
+pub(super) fn website_data_root() -> Option<PathBuf> {
+	#[cfg(target_os = "linux")]
+	if let Some(root) = std::env::var_os("STENCIL_WEBKIT_DATA_DIR") {
+		let root = PathBuf::from(root);
+		if root.is_absolute() {
+			return Some(root);
+		}
+	}
+	stencil_os::user::Env::current().state_dir(&crate::app_identity().id)
+}
+
+/// `WebKit/<dir>` under the website data root and the app's cache directory.
 pub fn store_dirs(dir: &str) -> (Option<PathBuf>, Option<PathBuf>) {
 	let env = stencil_os::user::Env::current();
 	let app = &crate::app_identity().id;
 	let at = |base: Option<PathBuf>| base.map(|base| base.join("WebKit").join(dir));
-	(at(env.state_dir(app)), at(env.cache_dir(app)))
+	(at(website_data_root()), at(env.cache_dir(app)))
 }
 
 /// Removes the data and cache directories of the store kept in `dir`

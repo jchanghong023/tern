@@ -26,11 +26,14 @@ const MAX_PENDING: usize = 8 << 20;
 const INTERVAL: Duration = Duration::from_secs(1);
 
 /// The open log, for [`flush`].
-static LOG: OnceLock<Arc<Shared>> = OnceLock::new();
+static LOG: OnceLock<LogFile> = OnceLock::new();
 
 /// The log file as the formatter's writer.
 #[derive(Clone)]
-pub struct LogFile(Arc<Shared>);
+pub struct LogFile {
+	normal: Option<Arc<Shared>>,
+	errors: Option<Arc<Shared>>,
+}
 
 /// What the logging threads and the writer share.
 struct Shared {
@@ -65,36 +68,79 @@ struct Disk {
 }
 
 impl LogFile {
-	/// Opens (appends to) `<dir>/<role>.log`, creating the directory, and
-	/// starts its writer.
-	pub fn open(dir: &Path, role: &str) -> io::Result<Self> {
+	/// Starts each configured writer independently. Keep the regular file's
+	/// failure for the subscriber to report even if the error file opened.
+	pub fn open(
+		dir: Option<&Path>,
+		error_dir: Option<&Path>,
+		role: &str,
+	) -> (Option<Self>, Option<io::Error>) {
+		let (normal, unopened) = match dir.map(|root| Shared::start(root, role)).transpose() {
+			Ok(normal) => (normal, None),
+			Err(e) => (None, Some(e)),
+		};
+		let errors = error_dir
+			.filter(|root| Some(*root) != dir)
+			.and_then(|root| {
+				Shared::start(root, role)
+					.inspect_err(|e| {
+						crate::errln!("stencil-trace: cannot open error log in {}: {e}", root.display());
+					})
+					.ok()
+			});
+		if normal.is_none() && errors.is_none() {
+			return (None, unopened);
+		}
+		let log = Self { normal, errors };
+		let _ = LOG.set(log.clone());
+		(Some(log), unopened)
+	}
+
+	pub fn has_error_file(&self) -> bool {
+		self.errors.is_some()
+	}
+
+	fn outputs(&self) -> impl Iterator<Item = &Shared> {
+		self
+			.normal
+			.as_deref()
+			.into_iter()
+			.chain(self.errors.as_deref())
+	}
+}
+
+impl Shared {
+	/// A stalled error volume must not block the regular writer.
+	fn start(dir: &Path, role: &str) -> io::Result<Arc<Self>> {
 		fs::create_dir_all(dir)?;
 		let disk = Disk::open(dir.join(format!("{role}.log")))?;
-		let shared = Arc::new(Shared {
+		let shared = Arc::new(Self {
 			pending: Mutex::new(Pending::default()),
 			wake:    Condvar::new(),
 			disk:    Mutex::new(disk),
 		});
 		let writer = Arc::clone(&shared);
 		Builder::new("stencil-log", Qos::Background).spawn(move || writer.run())?;
-		let _ = LOG.set(Arc::clone(&shared));
-		Ok(Self(shared))
+		Ok(shared)
 	}
 }
 
 /// Writes the buffered lines from the calling thread.
 pub fn flush() {
-	if let Some(shared) = LOG.get() {
-		shared.write_pending();
+	if let Some(log) = LOG.get() {
+		for shared in log.outputs() {
+			shared.write_pending();
+		}
 	}
 }
 
 /// Wakes the writer for the buffered lines, without waiting for it.
 pub fn flush_soon() {
-	let Some(shared) = LOG.get() else { return };
-	let pending = !shared.pending.lock().bytes.is_empty();
-	if pending {
-		shared.wake.notify_one();
+	let Some(log) = LOG.get() else { return };
+	for shared in log.outputs() {
+		if !shared.pending.lock().bytes.is_empty() {
+			shared.wake.notify_one();
+		}
 	}
 }
 
@@ -185,16 +231,19 @@ fn generation(path: &Path, n: u32) -> PathBuf {
 
 /// One formatted line on its way to the buffer.
 pub struct Line<'a> {
-	/// The log.
-	shared: &'a Shared,
+	/// Absent for non-errors when only the error file opened.
+	shared: Option<&'a Shared>,
 	/// A warning or an error: the writer wakes for it.
 	urgent: bool,
 }
 
 impl Write for Line<'_> {
 	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+		let Some(shared) = self.shared else {
+			return Ok(buf.len());
+		};
 		let wake = {
-			let mut pending = self.shared.pending.lock();
+			let mut pending = shared.pending.lock();
 			if pending.bytes.len() + buf.len() > MAX_PENDING {
 				pending.dropped += 1;
 				return Ok(buf.len());
@@ -203,7 +252,7 @@ impl Write for Line<'_> {
 			self.urgent || pending.bytes.len() >= WAKE
 		};
 		if wake {
-			self.shared.wake.notify_one();
+			shared.wake.notify_one();
 		}
 		Ok(buf.len())
 	}
@@ -217,11 +266,16 @@ impl<'a> MakeWriter<'a> for LogFile {
 	type Writer = Line<'a>;
 
 	fn make_writer(&'a self) -> Self::Writer {
-		Line { shared: &self.0, urgent: false }
+		Line { shared: self.normal.as_deref(), urgent: false }
 	}
 
 	fn make_writer_for(&'a self, meta: &Metadata<'_>) -> Self::Writer {
-		Line { shared: &self.0, urgent: *meta.level() <= Level::WARN }
+		let shared = if *meta.level() == Level::ERROR {
+			self.errors.as_deref().or(self.normal.as_deref())
+		} else {
+			self.normal.as_deref()
+		};
+		Line { shared, urgent: *meta.level() <= Level::WARN }
 	}
 }
 
@@ -263,9 +317,45 @@ mod tests {
 	}
 
 	fn line(shared: &Shared, text: &str) {
-		Line { shared, urgent: false }
+		Line { shared: Some(shared), urgent: false }
 			.write_all(text.as_bytes())
 			.expect("write");
+	}
+
+	#[test]
+	fn only_errors_reach_the_persistent_log_and_rotate_independently() {
+		let fast = tempfile::tempdir().expect("fast");
+		let persistent = tempfile::tempdir().expect("persistent");
+		let log = LogFile {
+			normal: Some(Arc::new(scratch(fast.path()))),
+			errors: Some(Arc::new(scratch(persistent.path()))),
+		};
+		let subscriber = tracing_subscriber::fmt()
+			.with_writer(log.clone())
+			.without_time()
+			.with_target(false)
+			.with_ansi(false)
+			.finish();
+		tracing::subscriber::with_default(subscriber, || {
+			tracing::info!("ordinary");
+			tracing::warn!("warning");
+			tracing::error!("first failure");
+			let errors = log.errors.as_ref().expect("errors");
+			errors.write_pending();
+			errors.disk.lock().len = CAP;
+			tracing::error!("second failure");
+		});
+		for output in log.outputs() {
+			output.write_pending();
+		}
+		let regular = fs::read_to_string(fast.path().join("app.log")).expect("regular");
+		assert_eq!(regular.lines().count(), 2);
+		assert!(regular.contains("ordinary") && regular.contains("warning"));
+		for (name, message) in [("app.1.log", "first failure"), ("app.log", "second failure")] {
+			let text = fs::read_to_string(persistent.path().join(name)).expect(name);
+			assert_eq!(text.lines().count(), 1);
+			assert!(text.contains(message));
+		}
 	}
 
 	#[test]

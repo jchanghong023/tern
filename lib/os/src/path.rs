@@ -9,8 +9,33 @@
 use std::{
 	borrow::Cow,
 	ffi::OsStr,
+	io,
 	path::{Path, PathBuf},
 };
+
+/// Calls `op` with a socket pathname valid only for the duration of the call.
+/// On Linux, paths exceeding `sun_path`'s 107 bytes plus NUL reach the same
+/// file through an open descriptor for its directory. `O_PATH` needs no
+/// directory read permission; normal search and socket permissions apply.
+///
+/// # Errors
+/// When the directory cannot be opened or `op` fails.
+pub fn with_socket_path<T>(path: &Path, op: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+	#[cfg(target_os = "linux")]
+	if path.as_os_str().len() >= 108
+		&& let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+		&& !parent.is_empty()
+	{
+		use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _};
+
+		let dir = std::fs::File::options()
+			.read(true)
+			.custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+			.open(parent)?;
+		return op(&PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name));
+	}
+	op(path)
+}
 
 /// The extensions Windows runs a program by when its name has none.
 #[cfg(windows)]

@@ -227,6 +227,8 @@ pub struct Conn {
 	pub(super) wire_paced: bool,
 	/// Events read while waiting for another one ([`Conn::wait_for`]).
 	backlog:               RefCell<VecDeque<Event>>,
+	/// A key or commit in this batch may already have feedback to present.
+	typed:                 Cell<bool>,
 	/// Atoms interned by name after start ([`Conn::atom`]).
 	interned:              RefCell<HashMap<String, u32>>,
 }
@@ -325,6 +327,7 @@ impl Conn {
 			shape,
 			wire_paced,
 			backlog: RefCell::new(VecDeque::new()),
+			typed: Cell::new(false),
 			interned: RefCell::new(HashMap::new()),
 		};
 		// The root's properties (resources, work area) and monitors.
@@ -850,7 +853,10 @@ pub fn run(options: &WindowOptions, app: Box<dyn App>) -> ! {
 			x.handle(&shared, event);
 			// Keep input ordered, but don't let a busy X connection starve
 			// worker wakes or the frame that shows the accumulated changes.
-			if batch_end.is_some_and(|end| Instant::now() >= end) {
+			// Don't spend the rest of the 4 ms slice draining unrelated X
+			// events after typing. Pick up any PTY echo before servicing the
+			// frame; the normal deadline still gates presentation.
+			if batch_end.is_some_and(|end| x.typed.take() || Instant::now() >= end) {
 				shared.deliver();
 				break;
 			}

@@ -998,6 +998,27 @@ mod tests {
 		assert_eq!(loaded(&plugins), ["x"]);
 	}
 
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn centos7_plugin_install_is_shared_across_profiles() {
+		let tmp = tempfile::tempdir().unwrap();
+		let source = tmp.path().join("source");
+		write_package(&source, "shared");
+		let root = tmp.path().join("tern");
+		let directory = |profile: &str| {
+			super::super::package_dir(stencil_os::user::Env::new(&|key| match key {
+				"TERN_CENTOS7_ROOT" => Some(root.clone().into_os_string()),
+				"TERN_CONFIG_DIR" => Some(root.join("config").into_os_string()),
+				"TERN_CENTOS7_RUNTIME" => Some(tmp.path().join(profile).into_os_string()),
+				_ => None,
+			}))
+			.unwrap()
+		};
+		let added = put(&directory("one"), &source, None, false).unwrap();
+		assert_eq!(added.dir, root.join("plugins/shared"));
+		assert_eq!(loaded(&directory("two")), ["shared"]);
+	}
+
 	#[test]
 	fn a_package_directory_stays_inside_its_clone() {
 		let tmp = tempfile::tempdir().unwrap();
