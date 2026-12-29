@@ -17,14 +17,17 @@
 //! the child with `MIT-SHM` (an image in memory the server maps, released
 //! by its completion event), else, where the server cannot map the host's
 //! memory (a remote server), with core `PutImage` requests in bands within
-//! the request size limit. A frame whose size is off the page's pixels by
-//! more than 2 px (a layout catching up, a page box the look scales) is
+//! the request size limit. On paced remote connections, only changed rows
+//! are sent, a bounded batch at a time (`upload`). A frame whose size is off
+//! the page's pixels by more than 2 px (layout catching up or scaling) is
 //! scaled to them, nearest pixel. Changes apply at once: the child moves,
 //! reshapes and restacks as the page is placed and ordered. With no frame
 //! callbacks on X11, the page may draw its next frame a refresh period of
 //! the monitor the window opened on after the last one was put (hidden: at
 //! 60 Hz). The image last put repaints the child when the server exposes
 //! it, and is the page's snapshot.
+
+mod upload;
 
 use std::{
 	cell::Cell,
@@ -33,22 +36,23 @@ use std::{
 	rc::Rc,
 };
 
+use upload::{BATCH_PIXELS, Upload};
 use x11rb::{
 	connection::{Connection as _, RequestConnection as _},
 	protocol::{
 		shape::{self, ConnectionExt as _, SK, SO},
 		shm::{self, ConnectionExt as _},
 		xproto::{
-			ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux,
-			EventMask, Gravity, ImageFormat, ImageOrder, Rectangle, StackMode, VisualClass,
-			WindowClass,
+			ClientMessageEvent, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
+			CreateWindowAux, EventMask, Gravity, ImageFormat, ImageOrder, Rectangle, StackMode,
+			VisualClass, WindowClass,
 		},
 	},
 };
 
 use super::{Effects, region, slot_failed, still};
 use crate::{
-	DRect, DVec2, WebViewId, WebViewLook, WebViewSnapshot,
+	DRect, DVec2, WebRect, WebViewId, WebViewLook, WebViewSnapshot,
 	linux::{
 		now,
 		web::{
@@ -139,6 +143,14 @@ impl Target {
 		} else {
 			[b, g, r, a]
 		}
+	}
+
+	/// Converts a full frame and its subsequent RGBA patches identically.
+	fn convert(self, mut px: [u8; 4], format: Format) -> [u8; 4] {
+		if format == Format::Rgba8888 {
+			px.swap(0, 2);
+		}
+		self.pixel(px, format == Format::Xrgb8888)
 	}
 
 	/// Premultiplied `[r, g, b, a]` of the server's pixel `px`.
@@ -245,6 +257,8 @@ pub struct Presenter {
 	grab:    Option<f64>,
 	/// Rows of a crop for `PutImage`.
 	scratch: Vec<u8>,
+	/// Unsent changes of a child without shared memory on a paced connection.
+	upload:  Upload,
 }
 
 impl Presenter {
@@ -315,6 +329,7 @@ impl Presenter {
 			period,
 			grab: None,
 			scratch: Vec::new(),
+			upload: Upload::default(),
 		})
 	}
 
@@ -431,6 +446,7 @@ impl Presenter {
 			if self.bounds.take().is_some() {
 				let _ = xcb.unmap_window(self.window);
 			}
+			self.upload.place(WebRect::default(), false);
 			self.shaped.clear();
 			return;
 		};
@@ -443,7 +459,8 @@ impl Presenter {
 				.height((bounds[3] - bounds[1]) as u32);
 			let _ = xcb.configure_window(self.window, &aux);
 		}
-		if self.shape && (moved || visible != self.shaped) {
+		let changed = moved || visible != self.shaped;
+		if self.shape && changed {
 			if visible.len() == 1 {
 				let _ = xcb.shape_mask(SO::SET, SK::BOUNDING, self.window, 0, 0, x11rb::NONE);
 			} else {
@@ -471,13 +488,14 @@ impl Presenter {
 		if self.bounds.replace(bounds).is_none() {
 			let _ = xcb.map_window(self.window);
 		}
-		if fresh || moved {
-			self.put();
+		if fresh || changed || self.upload.crop.width != 0 {
+			self.put(changed);
 		}
 	}
 
-	/// Puts the frame shown into the child, cropped to it.
-	fn put(&mut self) {
+	/// Puts the frame shown into the child, cropped to it. On a paced
+	/// connection the loop drains the pending regions after input dispatch.
+	fn put(&mut self, repaint: bool) {
 		let (Some(bounds), Some(index)) = (self.bounds, self.shown) else {
 			return;
 		};
@@ -497,6 +515,7 @@ impl Presenter {
 		let _span = tracing::trace_span!("web_put", width, height).entered();
 		match &image.memory {
 			Memory::Shm { seg, .. } => {
+				self.upload.place(WebRect::default(), false);
 				let put = xcb.shm_put_image(
 					self.window,
 					self.gc,
@@ -518,42 +537,85 @@ impl Presenter {
 					image.busy += 1;
 				}
 			},
-			Memory::Heap(bytes) => {
-				let stride = image.width as usize * 4;
-				let row = width as usize * 4;
-				let limit = xcb.maximum_request_bytes().saturating_sub(PUT_HEADER);
-				let band = (limit / row).clamp(1, height as usize);
-				let mut y = 0;
-				while y < height as usize {
-					let rows = band.min(height as usize - y);
-					let top = (src_y as usize + y) * stride + src_x as usize * 4;
-					let data = if row == stride {
-						&bytes[top..top + rows * row]
-					} else {
-						self.scratch.clear();
-						for r in 0..rows {
-							self
-								.scratch
-								.extend_from_slice(&bytes[top + r * stride..][..row]);
-						}
-						&self.scratch[..]
-					};
-					let _ = xcb.put_image(
-						ImageFormat::Z_PIXMAP,
-						self.window,
-						self.gc,
-						width as u16,
-						rows as u16,
-						0,
-						y as i16,
-						0,
-						depth,
-						data,
-					);
-					y += rows;
+			Memory::Heap(_) => {
+				let crop = WebRect { x: src_x, y: src_y, width, height };
+				if self.x.wire_paced {
+					self.upload.place(crop, repaint);
+				} else {
+					let limit = xcb.maximum_request_bytes().saturating_sub(PUT_HEADER);
+					let band = (limit / (width as usize * 4)).max(1) as u32;
+					let mut y = 0;
+					while y < height {
+						let rows = band.min(height - y);
+						self.put_pixels(WebRect { y: src_y + y, height: rows, ..crop }, 0, y as i16);
+						y += rows;
+					}
 				}
 			},
 		}
+	}
+
+	/// One packed X11 request, borrowing full-width bands directly.
+	fn put_pixels(&mut self, rect: WebRect, x: i16, y: i16) {
+		let image = self.images[self.shown.expect("a visible frame")]
+			.as_ref()
+			.expect("frame image");
+		let stride = image.width as usize * 4;
+		let row = rect.width as usize * 4;
+		let start = rect.y as usize * stride + rect.x as usize * 4;
+		let src = &image.bytes()[start..];
+		let data = if row == stride {
+			&src[..rect.height as usize * stride]
+		} else {
+			self.scratch.clear();
+			for line in src.chunks(stride).take(rect.height as usize) {
+				self.scratch.extend_from_slice(&line[..row]);
+			}
+			&self.scratch
+		};
+		let _ = self.x.xcb.put_image(
+			ImageFormat::Z_PIXMAP,
+			self.window,
+			self.gc,
+			rect.width as u16,
+			rect.height as u16,
+			x,
+			y,
+			0,
+			self.target.depth,
+			data,
+		);
+	}
+
+	/// Follow a small burst with an event to our own child. The server
+	/// returns it in request order, without a blocking reply on the UI thread.
+	fn send_batch(&mut self) {
+		let crop = self.upload.crop;
+		let limit = (self.x.xcb.maximum_request_bytes() - PUT_HEADER) / 4;
+		let mut remaining = BATCH_PIXELS;
+		// Bound request overhead as well as bytes for scattered changes.
+		for _ in 0..64 {
+			let Some(rect) = self.upload.take(remaining.min(limit as u32)) else {
+				break;
+			};
+			self.put_pixels(rect, (rect.x - crop.x) as i16, (rect.y - crop.y) as i16);
+			remaining -= rect.width * rect.height;
+		}
+		let marker =
+			ClientMessageEvent::new(32, self.window, self.x.atoms.STENCIL_WEB_UPLOAD, [0u32; 5]);
+		if self
+			.x
+			.xcb
+			.send_event(false, self.window, EventMask::NO_EVENT, marker)
+			.is_ok()
+		{
+			self.upload.sent();
+		}
+	}
+
+	/// The X server has processed one batch of page pixels.
+	pub fn uploaded(&mut self) {
+		self.upload.delivered();
 	}
 
 	/// Stacks the child just above `below`'s.
@@ -600,10 +662,9 @@ impl Presenter {
 		let copied = match frame {
 			Frame::Shm(shm) => {
 				let (w, h) = fit(shm.width, shm.height);
-				let opaque = shm.format == Format::Xrgb8888;
 				self.copy(w, h, |to| {
 					blit(to, (w, h), shm.data, shm.stride as usize, (shm.width, shm.height), |px| {
-						target.pixel(px, opaque)
+						target.convert(px, shm.format)
 					});
 				})
 			},
@@ -612,55 +673,53 @@ impl Presenter {
 					effects.frame_done = true;
 					return effects;
 				};
-				let matches = self.images[prev_idx]
-					.as_ref()
-					.is_some_and(|img| img.width == patch.width && img.height == patch.height);
-				if !matches {
+				let previous = self.images[prev_idx].as_ref().expect("shown image");
+				if previous.width != patch.width || previous.height != patch.height {
 					effects.frame_done = true;
 					return effects;
 				}
-				let Some(index) = self.slot(patch.width, patch.height) else {
-					effects.frame_done = true;
-					return effects;
+				// PutImage has already copied its bytes. Only an outstanding
+				// MIT-SHM put requires another slot for the new pixels.
+				let index = if previous.busy == 0 {
+					prev_idx
+				} else {
+					let Some(index) = self.slot(patch.width, patch.height) else {
+						effects.frame_done = true;
+						return effects;
+					};
+					let [previous, next] = self
+						.images
+						.get_disjoint_mut([prev_idx, index])
+						.expect("different slots");
+					next
+						.as_mut()
+						.expect("free image")
+						.bytes_mut()
+						.copy_from_slice(previous.as_ref().expect("shown image").bytes());
+					index
 				};
-				if index != prev_idx {
-					let prev_bytes = self.images[prev_idx]
-						.as_ref()
-						.expect("prev exists")
-						.bytes()
-						.to_vec();
-					if let Some(img) = self.images[index].as_mut() {
-						img.bytes_mut().copy_from_slice(&prev_bytes);
-					}
-				}
-				if let Some(img) = self.images[index].as_mut() {
-					let stride = patch.width as usize * 4;
-					let to = img.bytes_mut();
-					for (rect, bytes) in &patch.regions {
-						let row_bytes = rect.width as usize * 4;
-						for r in 0..rect.height as usize {
-							let dst_off = (rect.y as usize + r) * stride + rect.x as usize * 4;
-							let src_off = r * row_bytes;
-							if let (Some(dst), Some(src)) = (
-								to.get_mut(dst_off..dst_off + row_bytes),
-								bytes.get(src_off..src_off + row_bytes),
-							) {
-								for (d, s) in dst
-									.as_chunks_mut::<4>()
-									.0
-									.iter_mut()
-									.zip(src.as_chunks::<4>().0)
-								{
-									*d = target.pixel([s[2], s[1], s[0], s[3]], false);
-								}
-							}
+				let stride = patch.width as usize * 4;
+				let to = self.images[index]
+					.as_mut()
+					.expect("patch image")
+					.bytes_mut();
+				for (rect, bytes) in &patch.regions {
+					let row_bytes = rect.width as usize * 4;
+					for (r, row) in bytes.chunks_exact(row_bytes).enumerate() {
+						let start = (rect.y as usize + r) * stride + rect.x as usize * 4;
+						for (dst, src) in to[start..start + row_bytes]
+							.as_chunks_mut::<4>()
+							.0
+							.iter_mut()
+							.zip(row.as_chunks::<4>().0)
+						{
+							*dst = target.convert(*src, Format::Rgba8888);
 						}
 					}
-					self.shown = Some(index);
-					true
-				} else {
-					false
+					self.upload.patch(*rect);
 				}
+				self.shown = Some(index);
+				true
 			},
 			Frame::Dmabuf(dmabuf) => match egl::read_back(&dmabuf) {
 				Some(pixels) => {
@@ -700,6 +759,13 @@ impl Presenter {
 			return false;
 		};
 		fill(image.bytes_mut());
+		if self.upload.crop.width != 0
+			&& let Some(previous) = self.shown
+		{
+			let old = self.images[previous].as_ref().expect("shown image");
+			let new = self.images[index].as_ref().expect("filled image");
+			self.upload.compare(width, old.bytes(), new.bytes());
+		}
 		self.shown = Some(index);
 		true
 	}
@@ -719,6 +785,7 @@ impl Presenter {
 				}
 			}
 			self.shown = None;
+			self.upload.place(WebRect::default(), false);
 		}
 		let free = (0..SLOTS).find(|&i| {
 			Some(i) != self.shown && self.images[i].as_ref().is_some_and(|image| image.busy == 0)
@@ -823,16 +890,23 @@ impl Presenter {
 
 	/// The server exposed the child: the frame shown goes in again.
 	pub fn exposed(&mut self) {
-		self.put();
+		self.put(true);
 	}
 
-	/// When the page may draw its next frame.
+	/// When to drain another batch or let the page draw its next frame.
 	pub const fn due(&self) -> Option<f64> {
-		self.pending
+		if self.upload.ready() {
+			Some(0.0)
+		} else {
+			self.pending
+		}
 	}
 
 	/// Whether the page may draw its next frame at `now` (`true` once).
 	pub fn service(&mut self, now: f64) -> bool {
+		if self.upload.ready() {
+			self.send_batch();
+		}
 		if self.pending.is_some_and(|due| now + 0.001 >= due) {
 			self.pending = None;
 			return true;
@@ -858,6 +932,7 @@ impl Presenter {
 			}
 		}
 		self.shown = None;
+		self.upload.place(WebRect::default(), false);
 		let _ = self.x.xcb.free_gc(self.gc);
 		let _ = self.x.xcb.destroy_window(self.window);
 		Vec::new()
@@ -916,6 +991,8 @@ mod tests {
 		let lsb = Target { visual: 0, depth: 24, colormap: 0, swap: false };
 		let msb = Target { swap: true, ..lsb };
 		let argb = Target { depth: 32, ..lsb };
+		assert_eq!(lsb.convert([1, 2, 3, 4], Format::Rgba8888), [3, 2, 1, 4]);
+		assert_eq!(msb.convert([1, 2, 3, 4], Format::Rgba8888), [4, 1, 2, 3]);
 		assert_eq!(lsb.pixel([1, 2, 3, 4], false), [1, 2, 3, 4]);
 		assert_eq!(lsb.pixel([1, 2, 3, 4], true), [1, 2, 3, 255]);
 		assert_eq!(msb.pixel([1, 2, 3, 4], false), [4, 3, 2, 1]);

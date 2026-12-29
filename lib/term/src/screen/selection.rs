@@ -316,6 +316,31 @@ impl Screen {
 		(vis < self.rows).then_some((vis as u16, next_col))
 	}
 
+	/// Home or End of the command line containing this caret. Only a soft
+	/// wrap joins rows; a hard break can separate another prompt or output.
+	#[must_use]
+	pub fn input_edge(&self, (row, col): (u16, u16), end: bool) -> Option<(u16, u16)> {
+		let start = self.input_start()?;
+		if (row, col) < start || usize::from(row) >= self.rows {
+			return None;
+		}
+		let mut line = usize::from(row).checked_sub(self.scroll.offset)?;
+		let first = usize::from(start.0) - self.scroll.offset;
+		let edge = if end {
+			while self.grid[line].wrapped && line + 1 < self.rows {
+				line += 1;
+			}
+			xlimit(&self.grid[line]) as u16
+		} else {
+			while line > first && self.grid[line - 1].wrapped {
+				line -= 1;
+			}
+			0
+		};
+		let vis = line + self.scroll.offset;
+		(vis < self.rows).then_some((vis as u16, edge).max(start))
+	}
+
 	/// Signed number of arrows to a click in the live command. A click in
 	/// a wide glyph lands at its start, not in the spacer.
 	#[must_use]
@@ -1206,6 +1231,8 @@ mod tests {
 		assert_eq!(screen.input_distance((1, 1)), None);
 		assert_eq!(screen.input_distance((0, 0)), None);
 		assert_eq!(screen.input_distance((2, 5)), None);
+		assert_eq!(screen.input_edge((2, 1), false), Some((1, 2)));
+		assert_eq!(screen.input_edge((1, 2), true), Some((2, 2)));
 	}
 
 	#[test]

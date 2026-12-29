@@ -1,13 +1,14 @@
-//! Shell integration: what makes zsh, bash, fish, PowerShell, xonsh and nushell
-//! tell the terminal where their prompts and commands begin and end, which
-//! directory they are in, and what the window title should be, and what makes
-//! their `ssh` carry the terminal's terminfo entry to the host
+//! Shell integration: what makes zsh, bash, fish, tcsh, PowerShell, xonsh and
+//! nushell tell the terminal where their prompts and commands begin and end,
+//! which directory they are in, and what the window title should be, and what
+//! makes their `ssh` carry the terminal's terminfo entry to the host
 //! (`shell/ssh/ssh.sh`).
 //!
 //! The scripts live in `lib/term/shell` and are embedded here. [`install`]
 //! writes them out, and [`inject`] rewrites one shell's spawn so that it reads
 //! them: zsh through `ZDOTDIR`, bash through `ENV` plus `--posix`, fish through
-//! `XDG_DATA_DIRS` (plus `-C` when it resumes a program), PowerShell through
+//! `XDG_DATA_DIRS` (plus `-C` when it resumes a program), tcsh through a
+//! temporary startup `HOME` ([`inject_tcsh`]), PowerShell through
 //! `-NoExit -Command` after its profiles, xonsh through `--rc` (the integration
 //! reads the user's own run control files first), nushell through `-e` (which
 //! nu runs once it has read the user's files). wsl.exe starts the user's login
@@ -234,6 +235,9 @@ const CMD_PROMPT: &str = "$P$G";
 /// The environment variable holding the integration flags.
 const FLAGS: &str = "KITTY_SHELL_INTEGRATION";
 
+/// The real home while tcsh is looking for the startup shims.
+pub(crate) const TCSH_HOME: &str = "TERN_TCSH_HOME";
+
 /// The integration flags used when the caller has not chosen any.
 const DEFAULT_FLAGS: &str = "enabled";
 
@@ -253,6 +257,11 @@ const SCRIPTS: &[(&str, &str)] = &[
 	("bash/tern-acp.bash", include_str!("../shell/bash/tern-acp.bash")),
 	// Read by kitty.bash when the flags ask for a preset's native prompt.
 	("bash/native-prompt.bash", include_str!("../shell/bash/native-prompt.bash")),
+	("tcsh/.tcshrc", include_str!("../shell/tcsh/.tcshrc")),
+	("tcsh/startup.tcsh", include_str!("../shell/tcsh/startup.tcsh")),
+	("tcsh/.login", include_str!("../shell/tcsh/.login")),
+	("tcsh/tern.tcsh", include_str!("../shell/tcsh/tern.tcsh")),
+	("tcsh/cwd.awk", include_str!("../shell/tcsh/cwd.awk")),
 	("fish/vendor_conf.d/kitty-shell-integration.fish", FISH),
 	// Outside vendor_conf.d, which fish would read on its own: the integration
 	// reads it at the first prompt, when the pane asks for native completion.
@@ -298,6 +307,8 @@ enum Shell {
 	Bash,
 	/// `fish`, through `XDG_DATA_DIRS`.
 	Fish,
+	/// `tcsh`, through its startup files.
+	Tcsh,
 	/// `pwsh` (PowerShell 7) or `powershell` (Windows PowerShell 5.1), through
 	/// `-NoExit -Command`.
 	Pwsh,
@@ -361,10 +372,11 @@ pub(crate) fn installed(dir: &Path) -> bool {
 /// the default. The scripts honor `no-prompt-mark`, `no-cwd`, `no-title`,
 /// `no-cursor`, `no-ssh` and `native-prompt=<style>` ([`crate::PromptStyle`]):
 /// a preset (with `TERN_PROMPT_COLUMNS`) makes every shell's prompt native
-/// but xonsh's; `imported` does so only in a zsh running powerlevel10k. xonsh
-/// keeps its own title; nu gets `ssh` and the ACP agent CLIs only when they
-/// apply ([`nu_command`]); cmd only reports its directory ([`CMD_PROMPT_CWD`]).
-/// A wsl.exe's shell gets [`WSL_FLAG`] too.
+/// but xonsh's and tcsh's; `imported` does so only in a zsh running
+/// powerlevel10k. tcsh provides line editing, prompt and command marks and the
+/// directory. xonsh keeps its own title; nu gets `ssh` and the ACP agent CLIs
+/// only when they apply ([`nu_command`]); cmd only reports its directory
+/// ([`CMD_PROMPT_CWD`]). A wsl.exe's shell gets [`WSL_FLAG`] too.
 pub(crate) fn inject(program: &str, args: &mut Vec<String>, env: &mut Env, dir: &Path) -> bool {
 	let Some(shell) = shell_name(program) else {
 		return false;
@@ -376,6 +388,7 @@ pub(crate) fn inject(program: &str, args: &mut Vec<String>, env: &mut Env, dir: 
 		Shell::Zsh => inject_zsh(env, dir),
 		Shell::Bash => inject_bash(args, env, dir, program.starts_with('-')),
 		Shell::Fish => inject_fish(args, env, dir),
+		Shell::Tcsh => inject_tcsh(args, env, dir),
 		Shell::Pwsh => inject_powershell(args, env, dir),
 		Shell::Xonsh => inject_xonsh(args, dir),
 		Shell::Nu => inject_nu(args, env, dir, &flags),
@@ -405,6 +418,7 @@ fn shell_name(program: &str) -> Option<Shell> {
 		"zsh" => Some(Shell::Zsh),
 		"bash" => Some(Shell::Bash),
 		"fish" => Some(Shell::Fish),
+		"tcsh" => Some(Shell::Tcsh),
 		"pwsh" | "powershell" => Some(Shell::Pwsh),
 		"xonsh" => Some(Shell::Xonsh),
 		"nu" => Some(Shell::Nu),
@@ -601,6 +615,29 @@ fn inject_bash(args: &mut Vec<String>, env: &mut Env, dir: &Path, program_login:
 	if let Some(value) = rcfile {
 		env.set("KITTY_BASH_RCFILE", &value);
 	}
+	true
+}
+
+/// tcsh has no rc-file option. Only for a plain interactive or login spawn,
+/// redirect its startup lookup. System-wide startup files see that directory;
+/// the shims restore both `home` and `HOME` before sourcing any user file.
+/// In particular `-f`, commands and scripts must never inherit the redirect.
+fn inject_tcsh(args: &[String], env: &mut Env, dir: &Path) -> bool {
+	if !(args.is_empty() || args.len() == 1 && matches!(args[0].as_str(), "-i" | "-l")) {
+		return false;
+	}
+	let Some(home) = env
+		.text("HOME")
+		.filter(|home| Path::new(home).is_absolute())
+	else {
+		return false;
+	};
+	let shim = dir.join("tcsh");
+	if !shim.is_absolute() || Path::new(home) == shim || !shim.join(".tcshrc").is_file() {
+		return false;
+	}
+	env.set(TCSH_HOME, home.to_owned());
+	env.set("HOME", shim);
 	true
 }
 
@@ -1024,6 +1061,21 @@ mod tests {
 		lines: &[&str],
 		ready: &str,
 	) -> String {
+		run_prompted_counting(shell, initial, home, cwd, integration, lines, |text| {
+			text.matches(ready).count()
+		})
+	}
+
+	/// Type one line for each completed prompt, ignoring editor redraws.
+	fn run_prompted_counting(
+		shell: &str,
+		initial: &[&str],
+		home: &Path,
+		cwd: &Path,
+		integration: &Path,
+		lines: &[&str],
+		count: impl Fn(&str) -> usize,
+	) -> String {
 		let (mut child, mut reader, mut writer) =
 			spawn_integrated(shell, initial, home, cwd, integration, "enabled");
 		let (send, receive) = flume::unbounded::<Vec<u8>>();
@@ -1065,7 +1117,7 @@ mod tests {
 				writer.write_all(b"\x1b[?62;22c").expect("answer");
 			}
 			answered = attributes;
-			let ended = text.matches(ready).count();
+			let ended = count(&text);
 			for _ in prompts..ended {
 				if let Some(line) = lines.next() {
 					writer
@@ -1534,6 +1586,127 @@ mod tests {
 		assert!(inject("/bin/bash", &mut args, &mut env, &dir));
 		assert_eq!(env.text(FLAGS), Some(DEFAULT_FLAGS));
 		let _ = fs::remove_dir_all(&home);
+	}
+
+	#[test]
+	fn tcsh_redirects_only_interactive_startup() {
+		let dir = scratch("tcsh-spawn");
+		install(&dir).expect("install");
+		let home = dir.join("real home");
+		for given in [vec!["-c", "echo ok"], vec!["-f"], vec!["-it"], vec!["script.tcsh"]] {
+			let mut args: Vec<_> = given.iter().map(|arg| (*arg).to_owned()).collect();
+			let mut env = base_env(&home);
+			assert!(!inject("tcsh", &mut args, &mut env, &dir));
+			assert_eq!(args, given);
+			assert_eq!(env, base_env(&home));
+		}
+		let mut env = base_env(&home);
+		env.set(FLAGS, "enabled disabled");
+		let original = env.clone();
+		assert!(!inject("tcsh", &mut Vec::new(), &mut env, &dir));
+		assert_eq!(env, original);
+		let mut env = Env::new(Some(&[]));
+		assert!(!inject("tcsh", &mut Vec::new(), &mut env, &dir));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn tcsh_keeps_startup_history_and_hooks_while_editing_and_marking_commands() {
+		let Some(shell) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+			.map(|dir| dir.join("tcsh"))
+			.find(|path| path.is_file())
+		else {
+			return;
+		};
+		let shell = shell.to_str().expect("shell path");
+		let dir = scratch("tcsh sessions");
+		install(&dir).expect("install");
+		let home = dir.join("real home");
+		fs::create_dir(&home).expect("home");
+		crate::terminfo::install(&home.join(".terminfo")).expect("terminal capabilities");
+		for name in ["reverse_A", "reverse_Z"] {
+			fs::write(home.join(name), "").expect("completion candidate");
+		}
+		let rc = "echo \"RC[$HOME][$home]\"\nset history=100\nset savehist=100\nalias fromrc 'echo \
+		          FROM_RC'\nalias postcmd 'echo USER_POST'\n";
+		fs::write(home.join(".tcshrc"), rc).expect("rc");
+		fs::write(home.join(".cshrc"), "echo FALLBACK\n").expect("fallback");
+		fs::write(
+			home.join(".login"),
+			"echo \"LOGIN[$HOME]\"\nalias precmd 'echo USER_PRE-$status; set prompt=\"User%?> \"'\n",
+		)
+		.expect("login");
+		// tcsh can redraw the prompt mid-command. Wait for the first complete
+		// input marker after each precmd, not for precmd itself (before raw
+		// mode).
+		let output = run_prompted_counting(
+			shell,
+			&["-l"],
+			&home,
+			&dir.join("vanished"),
+			&dir,
+			&[
+				"fromrc",
+				"false",
+				"echo status-$status",
+				"echo word erase\x08OK",
+				"start\x1b[Hecho \x1b[F-end",
+				"app\x1bOHecho \x1bOF-end",
+				"echo LEFT RIGHT\x1b[1;5Dword \x1b[1;5C.",
+				"echo DEL\x1b[H\x1b[1;5C\x1b[3~\x1b[3;5~ OK",
+				"echo reverse_\x1b[Z",
+				"echo saved",
+				"echo s\x1b[A",
+				"cd ..",
+				"exit",
+			],
+			|text| {
+				text
+					.split("USER_PRE-")
+					.skip(1)
+					.filter(|part| part.contains("\x1b]133;B\x07"))
+					.count()
+			},
+		);
+		let path = home.display();
+		assert_eq!(output.matches(&format!("RC[{path}][{path}]")).count(), 1, "{output:?}");
+		assert_eq!(output.matches(&format!("LOGIN[{path}]")).count(), 1, "{output:?}");
+		assert!(!output.contains("FALLBACK"), "{output:?}");
+		assert!(output.contains(&osc7(&home)) && output.contains(&osc7(&dir)), "{output:?}");
+		assert!(output.contains("\x1b]133;A\x07User1> \x1b]133;B\x07"), "{output:?}");
+		assert!(output.contains("\x1b]133;D;1\x07USER_PRE-1"), "{output:?}");
+		let (prompt, _) = output.split_once("fromrc").expect("first input");
+		let mut screen = crate::Screen::new(120, 40);
+		screen.feed(prompt.as_bytes());
+		let start = screen.input_start().expect("input anchor");
+		assert_eq!(screen.cursor_cell(), Some(start), "{prompt:?}");
+		assert_eq!(usize::from(start.1), "User0> ".len(), "{prompt:?}");
+		let (startup, _) = output.split_once("\x1b]133;A").expect("first prompt");
+		assert!(!startup.contains("\x1b]133;C") && !startup.contains("\x1b]133;D"));
+		for result in
+			["FROM_RC", "status-1", "word OK", "start-end", "app-end", "LEFT word RIGHT.", "OK"]
+		{
+			assert!(
+				output.contains(&format!("USER_POST\r\n\x1b]133;C\x07{result}\r\n")),
+				"{output:?}"
+			);
+		}
+		assert!(output.contains("\x1b]133;C\x07reverse_Z\r\n"), "{output:?}");
+		assert_eq!(output.matches("\x1b]133;C\x07saved\r\n").count(), 2, "{output:?}");
+		let history = fs::read_to_string(home.join(".history")).expect("history in real home");
+		assert!(history.contains("echo word OK"), "{history}");
+		assert!(!dir.join("tcsh/.history").exists());
+		assert_eq!(fs::read_to_string(home.join(".tcshrc")).expect("rc"), rc);
+		fs::remove_file(home.join(".tcshrc")).expect("use fallback");
+		for flags in ["no-cwd", "no-prompt-mark"] {
+			let output = run_shell(shell, &["-i"], &home, &home, &dir, "exit\n", flags);
+			assert!(output.contains("FALLBACK"), "{output:?}");
+			assert!(!output.contains("LOGIN["), "{output:?}");
+			assert_eq!(output.contains("\x1b]7;"), flags != "no-cwd", "{output:?}");
+			assert_eq!(output.contains("\x1b]133;"), flags != "no-prompt-mark", "{output:?}");
+		}
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]

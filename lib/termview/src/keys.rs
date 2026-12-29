@@ -230,6 +230,8 @@ pub fn press(
 		Key::Escape => send(TermKey::Escape),
 		Key::Tab => send(TermKey::Tab),
 		Key::Backspace => send(TermKey::Backspace),
+		// Leave Ctrl+Insert and Shift+Insert to the host's clipboard shortcuts.
+		Key::Other(stencil_ui::Code::Insert) if m == Mods::EMPTY => send(TermKey::Insert),
 		Key::Delete => send(TermKey::Delete),
 		// Option+←/→ move by word, like Terminal.app.
 		Key::Left if mods.alt && !mods.ctrl && !mods.shift => {
@@ -632,6 +634,9 @@ mod tests {
 			assert_eq!(on(Key::Left, ctrl), Press::Send(TermKey::Left, Mods::CTRL));
 			assert_eq!(on(Key::Char('C'), ctrl_shift), Press::Copy);
 			assert_eq!(on(Key::Char('V'), ctrl_shift), Press::App);
+			let insert = Key::Other(stencil_ui::Code::Insert);
+			assert_eq!(on(insert, ctrl), Press::App);
+			assert_eq!(on(insert, SHIFT), Press::App);
 			// Win/Super chords are the app's; ⌘'s copy and line editing are
 			// Apple's.
 			assert_eq!(on(Key::Char('c'), win), Press::App);

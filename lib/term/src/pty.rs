@@ -931,7 +931,9 @@ impl Terminal {
 		shell::share_identity_with_wsl(&mut env);
 		// Never allow callers or inherited environments to supply the token;
 		// generate a fresh random one only when armed and non-elevated.
-		env.remove(&[crate::resume::TOKEN_ENV]);
+		// A tcsh redirect belongs only to the shell receiving it, never to
+		// another spawn's home-directory fallback.
+		env.remove(&[crate::resume::TOKEN_ENV, shell::TCSH_HOME]);
 		let resume_token = (resume && !stencil_os::user::is_elevated())
 			.then(crate::resume::Token::generate)
 			.flatten();

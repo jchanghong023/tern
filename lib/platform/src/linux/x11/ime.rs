@@ -569,11 +569,17 @@ impl Ime {
 			.map(|(why, stage, since)| (why, stage, age(since)));
 		let engine = state.observer.as_ref().and_then(engine::Observer::name);
 		format!(
-			"X11 input={} locale={:?} server={:?} engine={:?}\nenabled={} keyboard_focus={} caret={} \
-			 target={} stage={:?}\ncontext={} focused={} preedit={} forward_mask={:?} \
-			 unanswered={}\nattempts={} consecutive_failures={} last_failure_stage_age_s={failure:?} \
-			 last_xim_error={:?} retry_ms={:?}",
+			"X11 input={} mapping={} locale={:?} server={:?} engine={:?}\nenabled={} \
+			 keyboard_focus={} caret={} target={} stage={:?}\ncontext={} focused={} preedit={} \
+			 forward_mask={:?} unanswered={}\nattempts={} consecutive_failures={} \
+			 last_failure_stage_age_s={failure:?} last_xim_error={:?} retry_ms={:?}",
 			if x.input.uses_xi2() { "XI2" } else { "core" },
+			win.shared
+				.seat
+				.xkb
+				.borrow()
+				.as_ref()
+				.map_or("unavailable", |keyboard| keyboard.mapping()),
 			locale(),
 			self.server(),
 			engine,
@@ -1484,7 +1490,6 @@ impl Ime {
 		};
 		if !x.input.uses_xi2() {
 			super::input::dispatch_core_key(
-				x,
 				shared,
 				&win,
 				key.keycode,

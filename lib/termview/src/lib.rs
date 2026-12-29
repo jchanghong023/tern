@@ -1166,7 +1166,7 @@ struct Typing {
 	/// Typing held back from the program, in typing order
 	/// ([`TermPolicy::holds`]).
 	held:      VecDeque<typing::Held>,
-	/// The two caret positions of a Shift+arrow selection at a prompt.
+	/// The two caret positions of a keyboard selection at a prompt.
 	selection: Option<typing::InputSelection>,
 	/// Predictive local echo for a far-away program ([`predict`]).
 	predict:   predict::Predictor,

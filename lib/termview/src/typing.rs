@@ -24,9 +24,14 @@ pub(super) struct InputSelection {
 }
 
 impl Typing {
-	/// The shell moves by a plain arrow. The grid owns the highlight, so
-	/// shells without bindings for CSI 1;2D/C never insert their suffixes.
-	fn shift_arrow(&mut self, term: &mut Terminal, key: TermKey) -> bool {
+	/// The shell moves by the unmodified key. The grid owns the highlight,
+	/// so shells without bindings for shifted keys never insert their suffixes.
+	fn select_input(&mut self, term: &mut Terminal, key: TermKey, mods: Mods) -> bool {
+		if mods != Mods::SHIFT
+			|| !matches!(key, TermKey::Left | TermKey::Right | TermKey::Home | TermKey::End)
+		{
+			return false;
+		}
 		let screen = term.screen();
 		let Some(caret) = screen.input_caret() else {
 			return false;
@@ -35,7 +40,12 @@ impl Typing {
 			.selection
 			.filter(|_| screen.has_selection())
 			.unwrap_or(InputSelection { anchor: caret, head: caret });
-		let Some(head) = screen.input_step(sel.head, key == TermKey::Right) else {
+		let next = if matches!(key, TermKey::Home | TermKey::End) {
+			screen.input_edge(sel.head, key == TermKey::End)
+		} else {
+			screen.input_step(sel.head, key == TermKey::Right)
+		};
+		let Some(head) = next.filter(|&head| head != sel.head) else {
 			return true;
 		};
 		sel.head = head;
@@ -169,11 +179,7 @@ impl Grid {
 		mods: Mods,
 		base: Option<char>,
 	) {
-		// Shift+←/→ at a prompt selects here as it does where it was typed.
-		if mods == Mods::SHIFT
-			&& matches!(key, TermKey::Left | TermKey::Right)
-			&& self.typing.shift_arrow(term, key)
-		{
+		if self.typing.select_input(term, key, mods) {
 			self.draw(ui, term);
 			return;
 		}
@@ -521,10 +527,7 @@ fn perform(doc: &mut Document, root: NodeId, pressed: &KeyPress, press: Press) -
 			},
 			Press::Send(key, mods) => {
 				if let Some(term) = term.as_deref_mut() {
-					let selecting = mods == Mods::SHIFT
-						&& matches!(key, TermKey::Left | TermKey::Right)
-						&& grid.typing.shift_arrow(term, key);
-					if !selecting {
+					if !grid.typing.select_input(term, key, mods) {
 						grid
 							.typing
 							.predict

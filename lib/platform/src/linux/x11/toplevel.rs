@@ -482,20 +482,19 @@ impl Toplevel {
 	/// `_NET_WM_STATE`, `WM_STATE` or `_NET_WM_ALLOWED_ACTIONS` changed.
 	pub fn state_changed(&self, win: &Win) {
 		let atoms = &self.x.atoms;
-		let net: Vec<u32> = self
-			.x
-			.xcb
-			.get_property(false, self.window, atoms._NET_WM_STATE, AtomEnum::ATOM, 0, 64)
+		let xcb = self.x.xcb;
+		let net = xcb.get_property(false, self.window, atoms._NET_WM_STATE, AtomEnum::ATOM, 0, 64);
+		let allowed =
+			xcb.get_property(false, self.window, atoms._NET_WM_ALLOWED_ACTIONS, AtomEnum::ATOM, 0, 64);
+		let iconic = xcb.get_property(false, self.window, atoms.WM_STATE, atoms.WM_STATE, 0, 2);
+		let net: Vec<u32> = net
 			.ok()
 			.and_then(|cookie| cookie.reply().ok())
 			.and_then(|reply| reply.value32().map(Iterator::collect))
 			.unwrap_or_default();
 		let has = |atom: u32| net.contains(&atom);
 		// `None`: the window manager publishes no allowed actions for it.
-		let allowed = self
-			.x
-			.xcb
-			.get_property(false, self.window, atoms._NET_WM_ALLOWED_ACTIONS, AtomEnum::ATOM, 0, 64)
+		let allowed = allowed
 			.ok()
 			.and_then(|cookie| cookie.reply().ok())
 			.and_then(|reply| {
@@ -522,10 +521,7 @@ impl Toplevel {
 			suspended: has(atoms._NET_WM_STATE_HIDDEN),
 			..States::default()
 		};
-		let iconic = self
-			.x
-			.xcb
-			.get_property(false, self.window, atoms.WM_STATE, atoms.WM_STATE, 0, 2)
+		let iconic = iconic
 			.ok()
 			.and_then(|cookie| cookie.reply().ok())
 			.and_then(|reply| reply.value32().and_then(|mut v| v.next()))

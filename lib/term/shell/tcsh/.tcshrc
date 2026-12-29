@@ -1,0 +1,28 @@
+if ($?__tern_login_first) then
+    set home = "$__tern_home"
+    unset __tern_home
+else
+    source "$home/startup.tcsh"
+endif
+# A postcmd set in an rc is active immediately, even within sourced
+# scripts. Save it on the same input line so it won't run on shim code.
+if (-r "$home/.tcshrc") then
+    source "$home/.tcshrc"; set __tern_postcmd = "`alias postcmd`"; unalias postcmd
+else if (-r "$home/.cshrc") then
+    source "$home/.cshrc"; set __tern_postcmd = "`alias postcmd`"; unalias postcmd
+else
+    set __tern_postcmd = "`alias postcmd`"; unalias postcmd
+endif
+
+# tcsh loads history between the rc and .login. If there is a login file
+# still to run, point only the default history path back at the real home.
+if ($?loginsh && ! $?__tern_login_first && -r "$home/.login") then
+    if (! $?histfile) then
+        set histfile = "$home/.history"
+        set __tern_default_history
+    endif
+    set __tern_home = "$home"
+    set home = "$__tern_dir"
+else if ($?prompt) then
+    source "$__tern_dir/tern.tcsh"
+endif

@@ -102,7 +102,7 @@
 //! | ⌥ held over a picture in picture | see-through and click-through while held |
 //! | ⇧⌥⌘←↑→↓ | move the focused pane past its neighbor that way (or to that edge of the tab); the palette's Move pane to tab… moves it into another tab. With the mouse: drag a pane's grip |
 //! | ⌘, | settings (the preferences page; on macOS the menu bar's Settings… item takes it first). Open: ⌘F searches, Esc clears the search or closes, ⌘W closes |
-//! | ⌥⌘I, F12 | in a browser block, its page's Web Inspector (Edge's `DevTools` on Windows); elsewhere developer tools for Tern's own interface, open or closed (F12 alone on PCs; `"f12": "unbind"` hands F12 to programs) |
+//! | ⌥⌘I, F12 | in a browser block, its page's Web Inspector (Edge's `DevTools` on Windows); elsewhere developer tools for Tern's own interface (Ctrl+Shift+F12 on CentOS, leaving F12 to programs) |
 //! | ⌘P, ⌘O | open a file (the palette's Files scope: fuzzy over the focused pane's directory) |
 //! | ⌥⌘N | new note: an empty Markdown block beside the focused one, rendered, kept with the session (no file to name; closing it offers Undo) |
 //! | ⌘Z | while a closed note's Undo toast is up: bring the note back (else ⌘Z is the focused view's own) |
@@ -3297,6 +3297,14 @@ mod tests {
 		let typed = KeyPress::new(Key::Char('a'), NONE);
 		assert!(!grid_keeps(&app.ui, root, &typed), "an unbound key is the program's");
 		assert!(!claims(&app.ui, &typed));
+		if crate::settings::CENTOS7_CORE && cfg!(target_os = "linux") {
+			for n in 1..=12 {
+				let key = KeyPress::new(Key::F(n), NONE);
+				assert!(!grid_keeps(&app.ui, root, &key), "F{n} reaches the program");
+			}
+			let inspect = KeyPress::new(Key::F(12), Modifiers { primary: true, shift: true, ..NONE });
+			assert!(grid_keeps(&app.ui, root, &inspect));
+		}
 
 		type_key(&mut app, &back);
 		assert_eq!(app.session.tab().map(|t| t.id), first, "⌃⇧Tab showed the previous tab");

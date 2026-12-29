@@ -15,13 +15,17 @@ versions (`src/changelog.rs`).
 
 ### Added
 
+- Shift+Home and Shift+End select to the start or end of the command line at an integrated shell prompt
+
 #### Linux
 
 - The X11 sidebar shows the current IBus input method, with a reconnect button and a menu to copy diagnostics or restart Tern
-- The CentOS offline bundle includes precompiled ABKit 0.2.11 for browser blocks and splits; websites still need network access. The browser runs with ordinary user permissions, without a process sandbox; visit only trusted content. ABHost failures do not fall back, and per-page custom proxies are unsupported
-- The CentOS offline bundle offers adaptive, fast and safe launch modes for older X11 servers; quit Tern fully before switching modes
-- The CentOS offline bundle can report CPU, memory and X11 details without starting Tern
-- CentOS builds on older X11 servers without XI2.2 work with standard keyboard and mouse input, including arrow keys without XKB
+- The CentOS offline bundle includes ABKit 0.2.11 for browser blocks and splits, with smaller page updates on older X11 servers. Websites still need network access. The browser runs without a sandbox; visit only trusted content. ABHost failures do not fall back, and per-page custom proxies are unsupported
+- The CentOS offline bundle offers adaptive, fast and safe launch modes for older X11 servers, with shorter waits at startup and on the first keypress; quit Tern fully before switching modes
+- The CentOS offline bundle's `diagnose.csh` reports CPU, memory, X11 capabilities, keyboard mappings and tcsh compatibility without starting Tern
+- CentOS builds follow older X11 servers' keyboard and mouse settings, including navigation keys, function keys, modifiers and Num Lock
+- F12 reaches terminal programs on CentOS; Ctrl+Shift+F12 opens Tern's developer tools and F12 still inspects browser pages
+- Interactive tcsh sessions support word editing, history search, current directory tracking and command status without changing startup files
 
 ### Fixed
 

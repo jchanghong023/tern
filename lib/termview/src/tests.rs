@@ -842,7 +842,7 @@ impl stencil_term::Link for Recorder {
 }
 
 #[test]
-fn extended_function_keys_reach_the_program() {
+fn navigation_editing_and_extended_function_keys_reach_the_program() {
 	<stencil_effects::Effects as stencil_ui::Plugin>::register();
 	<stencil_kit::Kit as stencil_ui::Plugin>::register();
 	let mut doc = Document::new();
@@ -856,20 +856,55 @@ fn extended_function_keys_reach_the_program() {
 		grid.set_options(doc, Options { keyboard: Keyboard::Linux, ..Options::default() });
 	});
 	let input = handle.get(&doc).unwrap().input();
-	let mut key = |code: stencil_ui::Code, mods| {
+	let mut key = |key: Key, mods| {
 		let mut ev = Event::new(EventKind::KeyDown, input);
-		ev.key = Some(Key::from(code));
+		ev.key = Some(key);
 		ev.mods = mods;
 		keydown(&mut doc, handle.root(), &mut ev);
 	};
 	let none = Modifiers::default();
+	for (pressed, bytes) in [
+		(Key::Escape, "\x1b"),
+		(Key::Tab, "\t"),
+		(Key::Backspace, "\x7f"),
+		(Key::F(1), "\x1bOP"),
+		(Key::F(2), "\x1bOQ"),
+		(Key::F(3), "\x1bOR"),
+		(Key::F(4), "\x1bOS"),
+		(Key::F(5), "\x1b[15~"),
+		(Key::F(6), "\x1b[17~"),
+		(Key::F(7), "\x1b[18~"),
+		(Key::F(8), "\x1b[19~"),
+		(Key::F(9), "\x1b[20~"),
+		(Key::F(10), "\x1b[21~"),
+		(Key::F(11), "\x1b[23~"),
+		(Key::F(12), "\x1b[24~"),
+		(Key::Home, "\x1b[H"),
+		(Key::End, "\x1b[F"),
+		(Key::PageUp, "\x1b[5~"),
+		(Key::PageDown, "\x1b[6~"),
+		(Key::from(stencil_ui::Code::Insert), "\x1b[2~"),
+		(Key::Delete, "\x1b[3~"),
+	] {
+		key(pressed, none);
+		assert_eq!(sent.lock().as_slice(), bytes.as_bytes(), "{pressed:?}");
+		sent.lock().clear();
+	}
+	key(Key::Tab, Modifiers { shift: true, ..none });
+	let ctrl = Modifiers { primary: true, ..none };
+	key(Key::Left, ctrl);
+	key(Key::Right, ctrl);
+	key(Key::Backspace, ctrl);
+	assert_eq!(sent.lock().as_slice(), b"\x1b[Z\x1b[1;5D\x1b[1;5C\x08");
+	sent.lock().clear();
 	let super_key = Modifiers { secondary: true, ..none };
-	key(stencil_ui::Code::F13, none);
-	key(stencil_ui::Code::F20, Modifiers { primary: true, ..none });
-	key(stencil_ui::Code::F13, super_key);
+	let f13 = Key::from(stencil_ui::Code::F13);
+	key(f13, none);
+	key(Key::from(stencil_ui::Code::F20), Modifiers { primary: true, ..none });
+	key(f13, super_key);
 	assert_eq!(sent.lock().as_slice(), b"\x1b[57376u\x1b[57383;5u");
 	term.borrow_mut().screen_mut().feed(b"\x1b[>1u");
-	key(stencil_ui::Code::F13, super_key);
+	key(f13, super_key);
 	assert!(sent.lock().ends_with(b"\x1b[57376;9u"));
 }
 
@@ -1023,11 +1058,53 @@ fn shift_arrows_select_at_the_shell_but_reach_raw_programs_unmodified() {
 	shift(Key::Right);
 	assert_eq!(term.borrow().screen().selection_text().as_deref(), Some("c"));
 	assert_eq!(sent.lock().as_slice(), b"\x1b[D\x1b[D\x1b[C");
+	sent.lock().clear();
+	shift(Key::Home);
+	shift(Key::Home);
+	assert_eq!(term.borrow().screen().selection_text().as_deref(), Some("abc"));
+	shift(Key::End);
+	assert!(!term.borrow().screen().has_selection());
+	assert_eq!(sent.lock().as_slice(), b"\x1b[H\x1b[F");
+
+	// A new command, with the cursor between two wide glyphs. Reverse
+	// across the anchor before any cursor movement has echoed.
+	term
+		.borrow_mut()
+		.screen_mut()
+		.feed("\r\n\x1b]133;A\x07$ \x1b]133;B\x07a界文b\x1b[3D".as_bytes());
+	sent.lock().clear();
+	shift(Key::End);
+	assert_eq!(term.borrow().screen().selection_text().as_deref(), Some("文b"));
+	shift(Key::Home);
+	assert_eq!(term.borrow().screen().selection_text().as_deref(), Some("a界"));
+	assert_eq!(sent.lock().as_slice(), b"\x1b[F\x1b[H");
+
 	term.borrow_mut().screen_mut().feed(b"\r\n\x1b]133;C\x07");
 	sent.lock().clear();
 	shift(Key::Left);
 	shift(Key::Right);
-	assert_eq!(sent.lock().as_slice(), b"\x1b[1;2D\x1b[1;2C");
+	shift(Key::Home);
+	shift(Key::End);
+	assert_eq!(sent.lock().as_slice(), b"\x1b[1;2D\x1b[1;2C\x1b[1;2H\x1b[1;2F");
+
+	let mut forward = |key| {
+		handle.with_grid(&mut doc, |grid, doc| {
+			grid.type_key(doc, &mut term.borrow_mut(), key, Mods::SHIFT, None);
+		});
+	};
+	term
+		.borrow_mut()
+		.screen_mut()
+		.feed(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07abc");
+	sent.lock().clear();
+	forward(TermKey::Home);
+	assert_eq!(term.borrow().screen().selection_text().as_deref(), Some("abc"));
+	forward(TermKey::End);
+	assert!(!term.borrow().screen().has_selection());
+	term.borrow_mut().screen_mut().feed(b"\x1b[?1049h");
+	forward(TermKey::Home);
+	forward(TermKey::End);
+	assert_eq!(sent.lock().as_slice(), b"\x1b[H\x1b[F\x1b[1;2H\x1b[1;2F");
 }
 
 #[test]

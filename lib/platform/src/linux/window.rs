@@ -1091,30 +1091,19 @@ impl Win {
 	/// clipboard equivalents, the text field's key bindings, F11 full
 	/// screen, and typed text.
 	pub fn key(&self, code: u32, down: bool, repeat: bool) {
-		self.key_transition(code, down, repeat, None);
-	}
-
-	/// A dedicated arrow identified by a legacy X server's core mapping, not
-	/// by the fallback layout. `code` is its canonical evdev equivalent.
-	pub(super) fn key_with_symbol(&self, code: u32, key: Key, sym: u32, down: bool, repeat: bool) {
-		self.key_transition(code, down, repeat, Some((key, sym)));
-	}
-
-	fn key_transition(&self, code: u32, down: bool, repeat: bool, mapped: Option<(Key, u32)>) {
 		if down {
 			self.dropped.take();
 		}
 		let seat = &self.shared.seat;
 		let held = seat.held.get();
-		let (key, unshifted, chars, repeats) = if let Some((key, _)) = mapped {
-			(key, None, conventions::named_characters(key).map_or_default(String::from), true)
-		} else {
+		let (key, physical, unshifted, chars, repeats) = {
 			let xkb = seat.xkb.borrow();
 			let Some(xkb) = xkb.as_ref() else {
 				return;
 			};
 			let key = xkb.key(code, held);
-			(key, xkb.unshifted(code), xkb.characters(code, key), xkb.repeats(code))
+			let physical = xkb.physical(code);
+			(key, physical, xkb.unshifted(code), xkb.characters(code, key), xkb.repeats(physical))
 		};
 		if down && !repeat {
 			let (rate, delay) = seat.repeat_info.get();
@@ -1130,10 +1119,10 @@ impl Win {
 			seat.repeat.set(None);
 		}
 		let mods = held.modifiers(Keymap::Pc);
-		if self.webviews.keyed() && self.key_to_page(code, down, held, &chars, mapped) {
+		if self.webviews.keyed() && self.key_to_page(code, physical, down, held, &chars) {
 			return;
 		}
-		let at = super::keyboard::virtual_key(code);
+		let at = super::keyboard::virtual_key(physical);
 		let consumed =
 			self.dispatch(Event::Key { key, code: at, unshifted, chars, mods, repeat, down });
 		if !down {
@@ -1167,8 +1156,8 @@ impl Win {
 		if page {
 			if key == Key::F(11) && held == Held::default() {
 				self.toggle_fullscreen();
-			} else if let Some(sym) = self.page_keysym(code, mapped) {
-				self.webviews.key(self, code, sym, true, None, held);
+			} else if let Some(sym) = self.page_keysym(code) {
+				self.webviews.key(self, physical, sym, true, None, held);
 			}
 			return;
 		}
@@ -1198,7 +1187,7 @@ impl Win {
 			self.toggle_fullscreen();
 			return;
 		}
-		if mapped.is_none() && text_input == TextInput::On && !held.ctrl && !held.alt && !held.meta {
+		if text_input == TextInput::On && !held.ctrl && !held.alt && !held.meta {
 			self.type_key(code);
 		}
 	}
@@ -1208,15 +1197,8 @@ impl Win {
 	/// the app's key handling and menu accelerators, reaching the page only
 	/// when neither uses them. So does a plain Escape where the page's look
 	/// says so ([`crate::WebViewLook::escapes`]).
-	fn key_to_page(
-		&self,
-		code: u32,
-		down: bool,
-		held: Held,
-		chars: &str,
-		mapped: Option<(Key, u32)>,
-	) -> bool {
-		let Some(sym) = self.page_keysym(code, mapped) else {
+	fn key_to_page(&self, code: u32, physical: u32, down: bool, held: Held, chars: &str) -> bool {
+		let Some(sym) = self.page_keysym(code) else {
 			return false;
 		};
 		let function = (xkbcommon_dl::keysyms::F1..=xkbcommon_dl::keysyms::F35).contains(&sym);
@@ -1225,19 +1207,17 @@ impl Win {
 			return false;
 		}
 		let text = (!chars.is_empty() && !chars.chars().any(char::is_control)).then(|| chars.into());
-		self.webviews.key(self, code, sym, down, text, held)
+		self.webviews.key(self, physical, sym, down, text, held)
 	}
 
-	fn page_keysym(&self, code: u32, mapped: Option<(Key, u32)>) -> Option<u32> {
-		mapped.map(|(_, sym)| sym).or_else(|| {
-			self
-				.shared
-				.seat
-				.xkb
-				.borrow()
-				.as_ref()
-				.map(|xkb| xkb.sym(code))
-		})
+	fn page_keysym(&self, code: u32) -> Option<u32> {
+		self
+			.shared
+			.seat
+			.xkb
+			.borrow()
+			.as_ref()
+			.map(|xkb| xkb.sym(code))
 	}
 
 	/// Types evdev key `code` into the focused field through compose

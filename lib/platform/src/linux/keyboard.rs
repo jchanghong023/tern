@@ -7,15 +7,19 @@
 //! as Sommelier may pass a descriptor that doesn't seek) or the X server's
 //! XKB keyboard (through libxkbcommon-x11), with the modifier and layout
 //! state the server reports.
-//! When that fails, keys still type ([`Keyboard::fallback`]): xkbcommon
+//! On legacy X11 without XKB, the server's core symbols and modifiers
+//! take priority; only missing rows use the local layout.
+//! When a local layout is needed ([`Keyboard::fallback`]), xkbcommon
 //! compiles the layout the server names (X11's `_XKB_RULES_NAMES`) or its
 //! default one, and without libxkbcommon or its layout data the built-in US
 //! layout ([`us`]) stands in. A fallback on Wayland follows the keys pressed
 //! for its modifiers ([`StateFrom::Keys`]): the compositor's masks are for a
 //! keymap it doesn't have.
 
+mod core;
 mod us;
 
+use core::CoreKeymap;
 use std::{
 	ffi::{CStr, CString, c_char, c_void},
 	fs::File,
@@ -54,9 +58,10 @@ pub enum Typed {
 /// Where a keyboard's modifier and layout state comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateFrom {
-	/// The server's masks ([`Keyboard::set_modifiers`]): those of its own
-	/// keymap, or X11's core modifiers, which every xkb keymap puts first.
+	/// The server's masks and its matching XKB keymap.
 	Server,
+	/// X11's core masks when the server has no usable XKB keymap.
+	Core,
 	/// The keys pressed ([`Keyboard::follow`]), when the server's masks are
 	/// for a keymap the keyboard doesn't have.
 	Keys,
@@ -120,6 +125,8 @@ pub struct Keyboard {
 	map:   Map,
 	/// Where its state comes from.
 	state: StateFrom,
+	/// The legacy X server's symbols take precedence over the fallback layout.
+	core:  Option<Box<CoreKeymap>>,
 }
 
 /// A keymap of either kind.
@@ -146,14 +153,18 @@ impl Keyboard {
 		if xkb.is_none() {
 			tracing::warn!(size, "cannot compile the compositor's keymap");
 		}
-		Some(Self { map: Map::Xkb(xkb?), state: StateFrom::Server })
+		Some(Self { map: Map::Xkb(xkb?), state: StateFrom::Server, core: None })
 	}
 
 	/// The X server's core keyboard (XKB's: its keymap and current state) on
 	/// the `xcb_connection_t` `connection`, whose XKB extension this sets
 	/// up. `None` (logged) without libxkbcommon(-x11) or XKB.
 	pub fn from_x11(connection: NonNull<c_void>) -> Option<Self> {
-		Some(Self { map: Map::Xkb(Xkb::from_x11(connection)?), state: StateFrom::Server })
+		Some(Self {
+			map:   Map::Xkb(Xkb::from_x11(connection)?),
+			state: StateFrom::Server,
+			core:  None,
+		})
 	}
 
 	/// The layout `names` names, else the built-in US layout when
@@ -161,13 +172,44 @@ impl Keyboard {
 	/// server's keymap can't be had. Logs which.
 	pub fn fallback(names: &Names, state: StateFrom) -> Self {
 		let map = if let Some(xkb) = Xkb::from_names(names) {
-			tracing::warn!(?names, "typing with the layout the rule names give");
+			tracing::debug!(?names, "loaded local fallback keyboard layout");
 			Map::Xkb(xkb)
 		} else {
 			tracing::warn!("typing with the built-in US layout");
 			Map::Us(us::Us::default())
 		};
-		Self { map, state }
+		Self { map, state, core: None }
+	}
+
+	/// Use the server's core keyboard and modifier maps on legacy X11.
+	pub fn load_core(&mut self, xcb: &x11rb::xcb_ffi::XCBConnection) {
+		self.core = CoreKeymap::read(xcb).map(Box::new);
+		if self.core.is_none() {
+			tracing::warn!("cannot read the core keyboard map; using the fallback layout");
+		}
+	}
+
+	/// The active mapping, not just the extensions the server advertised.
+	pub const fn mapping(&self) -> &'static str {
+		if self.core.is_some() {
+			"server-core"
+		} else if matches!(self.state, StateFrom::Server) {
+			"server-XKB"
+		} else if matches!(self.map, Map::Xkb(_)) {
+			"local-XKB"
+		} else {
+			"built-in-US"
+		}
+	}
+
+	/// The PC position for an input event. A core server's wire index may
+	/// be unrelated to the evdev code at that position.
+	pub fn physical(&self, code: u32) -> u32 {
+		self
+			.core
+			.as_ref()
+			.and_then(|map| map.levels(code)?.physical())
+			.unwrap_or(code)
 	}
 
 	/// Applies the server's modifier state (depressed, latched and locked
@@ -176,6 +218,9 @@ impl Keyboard {
 	pub fn set_modifiers(&self, mods: [u32; 3], layouts: [u32; 3]) {
 		if self.state == StateFrom::Keys {
 			return;
+		}
+		if let Some(core) = &self.core {
+			core.set_modifiers(mods, layouts);
 		}
 		match &self.map {
 			Map::Xkb(xkb) => xkb.set_modifiers(mods, layouts),
@@ -186,6 +231,9 @@ impl Keyboard {
 	/// The modifier and layout state in effect, as
 	/// [`set_modifiers`](Self::set_modifiers) takes it.
 	pub fn modifiers(&self) -> ([u32; 3], [u32; 3]) {
+		if let Some(core) = &self.core {
+			return core.modifiers();
+		}
 		match &self.map {
 			Map::Xkb(xkb) => xkb.modifiers(),
 			Map::Us(us) => (us.modifiers(), [0; 3]),
@@ -223,6 +271,9 @@ impl Keyboard {
 
 	/// The physical modifiers in effect.
 	pub fn held(&self) -> Held {
+		if let Some(core) = &self.core {
+			return core.held();
+		}
 		match &self.map {
 			Map::Xkb(xkb) => xkb.held(),
 			Map::Us(us) => us.held(),
@@ -239,6 +290,9 @@ impl Keyboard {
 
 	/// The key symbol evdev key `code` produces in the current state.
 	pub fn sym(&self, code: u32) -> xkb_keysym_t {
+		if let Some(sym) = self.core.as_ref().and_then(|map| map.sym(code)) {
+			return sym;
+		}
 		match &self.map {
 			Map::Xkb(xkb) => xkb.sym(code),
 			Map::Us(us) => us.sym(code),
@@ -249,7 +303,11 @@ impl Keyboard {
 	fn printable(&self, sym: xkb_keysym_t) -> Option<char> {
 		match &self.map {
 			Map::Xkb(xkb) => xkb.printable(sym),
-			Map::Us(_) => us::char_of(sym),
+			Map::Us(_) => us::char_of(sym).or_else(|| match sym {
+				0xa0..=0xff => char::from_u32(sym),
+				0x0100_0100..=0x0110_ffff => char::from_u32(sym - 0x0100_0000),
+				_ => None,
+			}),
 		}
 	}
 
@@ -258,8 +316,15 @@ impl Keyboard {
 	/// ignored (`charactersIgnoringModifiers`), then the key of the physical
 	/// [`Code`].
 	pub fn key(&self, code: u32, held: Held) -> Key {
-		if let Some(key) = named(self.sym(code)) {
+		let sym = self.sym(code);
+		if let Some(key) = named(sym) {
 			return key;
+		}
+		if self.core.is_some() {
+			if let Some(ch) = self.printable(sym) {
+				return Key::Char(ch);
+			}
+			return Key::from(virtual_key(self.physical(code)));
 		}
 		self
 			.level_char(code, u32::from(held.shift))
@@ -283,6 +348,9 @@ impl Keyboard {
 	/// The printable character of evdev key `code`'s first key symbol at
 	/// shift level `level` of the current layout.
 	fn level_char(&self, code: u32, level: u32) -> Option<char> {
+		if let Some(pair) = self.core.as_ref().and_then(|map| map.levels(code)) {
+			return self.printable(if level == 0 { pair.base } else { pair.shifted });
+		}
 		let sym = match &self.map {
 			Map::Xkb(xkb) => xkb.level_sym(code, level),
 			Map::Us(_) => us::level_sym(code, level),
@@ -313,6 +381,16 @@ impl Keyboard {
 	/// The text evdev key `code` types into a field, through compose
 	/// sequences (dead keys first).
 	pub fn typed(&mut self, code: u32) -> Typed {
+		if let Some(sym) = self.core.as_ref().and_then(|map| map.sym(code)) {
+			if let Map::Xkb(xkb) = &mut self.map
+				&& let Some(typed) = xkb.compose_symbol(sym)
+			{
+				return typed;
+			}
+			return self
+				.printable(sym)
+				.map_or(Typed::Nothing, |ch| Typed::Text(ch.into()));
+		}
 		match &mut self.map {
 			Map::Xkb(xkb) => xkb.typed(code),
 			Map::Us(us) => {
@@ -615,9 +693,9 @@ impl Xkb {
 		(count > 0 && !syms.is_null()).then(|| unsafe { *syms })
 	}
 
-	/// See [`Keyboard::typed`].
-	fn typed(&mut self, code: u32) -> Typed {
-		let sym = self.sym(code);
+	/// Compose the actual server symbol, even when its keycode is unrelated
+	/// to the local keymap. `None` means the symbol should type normally.
+	fn compose_symbol(&mut self, sym: u32) -> Option<Typed> {
 		let dead = self.dead_character(sym);
 		if let Some(compose) = &mut self.compose {
 			let lib = compose.lib;
@@ -631,7 +709,7 @@ impl Xkb {
 						if let Some(ch) = dead {
 							compose.keys.push(ch);
 						}
-						return Typed::Composing(compose.keys.clone());
+						return Some(Typed::Composing(compose.keys.clone()));
 					},
 					xkb_compose_status::XKB_COMPOSE_COMPOSED => {
 						compose.keys.clear();
@@ -643,21 +721,29 @@ impl Xkb {
 						});
 						// SAFETY: as above.
 						unsafe { (lib.xkb_compose_state_reset)(compose.state.as_ptr()) };
-						return if text.is_empty() {
+						return Some(if text.is_empty() {
 							Typed::Nothing
 						} else {
 							Typed::Text(text)
-						};
+						});
 					},
 					xkb_compose_status::XKB_COMPOSE_CANCELLED => {
 						compose.keys.clear();
 						// SAFETY: as above.
 						unsafe { (lib.xkb_compose_state_reset)(compose.state.as_ptr()) };
-						return Typed::Nothing;
+						return Some(Typed::Nothing);
 					},
 					xkb_compose_status::XKB_COMPOSE_NOTHING => {},
 				}
 			}
+		}
+		None
+	}
+
+	/// See [`Keyboard::typed`].
+	fn typed(&mut self, code: u32) -> Typed {
+		if let Some(typed) = self.compose_symbol(self.sym(code)) {
+			return typed;
 		}
 		let (lib, state) = (self.lib, self.state);
 		let text = utf8(|buffer, size| {
@@ -816,6 +902,23 @@ fn utf8(get: impl Fn(*mut c_char, usize) -> i32) -> String {
 	String::from_utf8_lossy(&buffer[..len]).into_owned()
 }
 
+/// Dedicated navigation and editing keys, independent of the numeric keypad.
+const fn navigation_key(sym: xkb_keysym_t) -> Option<Key> {
+	Some(match sym {
+		keysyms::Left => Key::Left,
+		keysyms::Right => Key::Right,
+		keysyms::Up => Key::Up,
+		keysyms::Down => Key::Down,
+		keysyms::Home => Key::Home,
+		keysyms::End => Key::End,
+		keysyms::Prior => Key::PageUp,
+		keysyms::Next => Key::PageDown,
+		keysyms::Insert => Key::Other(Code::Insert),
+		keysyms::Delete => Key::Delete,
+		_ => return None,
+	})
+}
+
 /// The named [`Key`] of key symbol `sym`.
 const fn named(sym: xkb_keysym_t) -> Option<Key> {
 	Some(match sym {
@@ -823,17 +926,18 @@ const fn named(sym: xkb_keysym_t) -> Option<Key> {
 		keysyms::Escape => Key::Escape,
 		keysyms::Tab | keysyms::ISO_Left_Tab | keysyms::KP_Tab => Key::Tab,
 		keysyms::BackSpace => Key::Backspace,
-		keysyms::Delete | keysyms::KP_Delete => Key::Delete,
-		keysyms::Left | keysyms::KP_Left => Key::Left,
-		keysyms::Right | keysyms::KP_Right => Key::Right,
-		keysyms::Up | keysyms::KP_Up => Key::Up,
-		keysyms::Down | keysyms::KP_Down => Key::Down,
-		keysyms::Home | keysyms::KP_Home => Key::Home,
-		keysyms::End | keysyms::KP_End => Key::End,
-		keysyms::Prior | keysyms::KP_Prior => Key::PageUp,
-		keysyms::Next | keysyms::KP_Next => Key::PageDown,
+		keysyms::KP_Delete => Key::Delete,
+		keysyms::KP_Insert => Key::Other(Code::Insert),
+		keysyms::KP_Left => Key::Left,
+		keysyms::KP_Right => Key::Right,
+		keysyms::KP_Up => Key::Up,
+		keysyms::KP_Down => Key::Down,
+		keysyms::KP_Home => Key::Home,
+		keysyms::KP_End => Key::End,
+		keysyms::KP_Prior => Key::PageUp,
+		keysyms::KP_Next => Key::PageDown,
 		keysyms::space | keysyms::KP_Space => Key::Space,
-		_ => return None,
+		_ => return navigation_key(sym),
 	})
 }
 
@@ -875,6 +979,8 @@ mod tests {
 		assert_eq!(named(keysyms::KP_Enter), Some(Key::Enter));
 		assert_eq!(named(keysyms::ISO_Left_Tab), Some(Key::Tab), "Shift+Tab is still Tab");
 		assert_eq!(named(keysyms::KP_Next), Some(Key::PageDown));
+		assert_eq!(named(keysyms::KP_Insert), Some(Key::Other(Code::Insert)));
+		assert_eq!(named(keysyms::KP_0), None, "Num Lock still types a digit");
 		assert_eq!(named(keysyms::a), None);
 	}
 
@@ -938,7 +1044,7 @@ mod tests {
 	/// A keyboard on the built-in layout, as [`Keyboard::fallback`] makes
 	/// one without libxkbcommon.
 	fn us_keyboard(state: StateFrom) -> Keyboard {
-		Keyboard { map: Map::Us(us::Us::default()), state }
+		Keyboard { map: Map::Us(us::Us::default()), state, core: None }
 	}
 
 	#[test]

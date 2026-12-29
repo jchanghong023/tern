@@ -23,14 +23,14 @@
 //!
 //! The CentOS 7 package can fall back to core X11 when the server lacks
 //! `XInput` 2.2: keys still use XIM and use XKB when available; without
-//! XKB the core keyboard mapping identifies the dedicated arrow keys.
+//! XKB the server's keyboard and modifier maps determine what keys type.
 //! The pointer has discrete wheel buttons but no touch, gestures, or raw
 //! global events.
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use x11rb::{
-	connection::{Connection as _, RequestConnection as _},
+	connection::RequestConnection as _,
 	errors::{ConnectionError, ReplyError},
 	protocol::{
 		ErrorKind, Event,
@@ -44,13 +44,12 @@ use x11rb::{
 	},
 	xcb_ffi::XCBConnection,
 };
-use xkbcommon_dl::keysyms;
 
 use super::{CENTOS7_CORE, Conn, raw};
 #[cfg(feature = "global-input")]
 use crate::GlobalInput;
 use crate::{
-	DVec2, Key, ScrollPhase, keycodes,
+	DVec2, ScrollPhase,
 	linux::{
 		keyboard::{Keyboard, Names, StateFrom},
 		shared::{Axes, Shared, Touch},
@@ -93,52 +92,14 @@ struct Scroller {
 	touchpad: bool,
 }
 
-/// The core X11 server's keysym rows, indexed by the server's keycode.
-struct CoreKeymap {
-	first: u8,
-	width: usize,
-	syms:  Vec<u32>,
-}
-
-impl CoreKeymap {
-	fn read(xcb: &XCBConnection) -> Option<Self> {
-		let setup = xcb.setup();
-		let first = setup.min_keycode;
-		let count = setup.max_keycode - first + 1;
-		let reply = xcb.get_keyboard_mapping(first, count).ok()?.reply().ok()?;
-		Some(Self { first, width: reply.keysyms_per_keycode.into(), syms: reply.keysyms })
-	}
-
-	/// Only take dedicated arrows: every populated level names the same
-	/// direction. In particular, don't treat a keypad digit as an arrow
-	/// when Num Lock is on or override a key that types text in another layout.
-	fn arrow(&self, keycode: u8) -> Option<(Key, u32)> {
-		let start = usize::from(keycode.checked_sub(self.first)?) * self.width;
-		let (&sym, levels) = self.syms.get(start..start + self.width)?.split_first()?;
-		let key = match sym {
-			keysyms::Left => Key::Left,
-			keysyms::Right => Key::Right,
-			keysyms::Up => Key::Up,
-			keysyms::Down => Key::Down,
-			_ => return None,
-		};
-		levels
-			.iter()
-			.all(|&level| level == 0 || level == sym)
-			.then_some((key, sym))
-	}
-}
-
 /// The server's input protocol and device state.
 pub struct Input {
 	/// The negotiated `XInput` version, or `None` for core input.
-	version:     Option<(u16, u16)>,
-	/// The server's mapping for the legacy path without XKB.
-	core_keymap: RefCell<Option<CoreKeymap>>,
+	version: Option<(u16, u16)>,
 	/// The master pointer's device id, used only with `XInput`.
-	pointer:     u16,
+	pointer: u16,
 	/// Pointer devices' scroll valuators, by device id.
-	devices:     RefCell<HashMap<u16, Scroller>>,
+	devices: RefCell<HashMap<u16, Scroller>>,
 }
 
 impl Input {
@@ -173,12 +134,7 @@ impl Input {
 				&xkb::SelectEventsAux::new(),
 			);
 		}
-		let input = Self {
-			version,
-			core_keymap: RefCell::new(None),
-			pointer,
-			devices: RefCell::new(HashMap::new()),
-		};
+		let input = Self { version, pointer, devices: RefCell::new(HashMap::new()) };
 		if input.uses_xi2() {
 			input.scan(xcb);
 		}
@@ -476,22 +432,18 @@ pub fn monitor(xcb: &XCBConnection, root: Window, on: bool) {
 /// modifiers either way). Without XKB, the compatibility path also reads
 /// the core mapping, whose keycodes need not follow evdev.
 pub fn keyboard(x: &Conn) -> Keyboard {
-	let keyboard = Keyboard::from_x11(raw(x.xcb));
-	if !x.input.uses_xi2() {
-		*x.input.core_keymap.borrow_mut() = if keyboard.is_none() {
-			CoreKeymap::read(x.xcb)
-		} else {
-			None
-		};
-	}
-	keyboard.unwrap_or_else(|| {
+	Keyboard::from_x11(raw(x.xcb)).unwrap_or_else(|| {
 		let names = x
 			.xcb
 			.get_property(false, x.root, x.atom("_XKB_RULES_NAMES"), AtomEnum::STRING, 0, 1024)
 			.ok()
 			.and_then(|cookie| cookie.reply().ok())
 			.map_or_default(|reply| Names::from_x11(&reply.value));
-		Keyboard::fallback(&names, StateFrom::Server)
+		let mut keyboard = Keyboard::fallback(&names, StateFrom::Core);
+		if !x.input.uses_xi2() {
+			keyboard.load_core(x.xcb);
+		}
+		keyboard
 	})
 }
 
@@ -581,7 +533,7 @@ pub fn handle(x: &Conn, shared: &Rc<Shared>, event: Event, core_repeat: bool) {
 		// The keyboard's own keys reach a window taking `XInput` keys as
 		// `XInput` events; core key events count only when another client
 		// sent them.
-		Event::KeyPress(e) | Event::KeyRelease(e) if sent(&e) => sent_key(x, shared, &e),
+		Event::KeyPress(e) | Event::KeyRelease(e) if sent(&e) => sent_key(shared, &e),
 		Event::KeyPress(e) | Event::KeyRelease(e) if !x.input.uses_xi2() => {
 			core_key(x, shared, &e, core_repeat);
 		},
@@ -869,14 +821,14 @@ fn core_key(x: &Conn, shared: &Shared, e: &xproto::KeyPressEvent, repeat: bool) 
 		restore_focus(shared, &win, e.event);
 	}
 	if !x.ime.filter_core_key(x, e, down, repeat) {
-		dispatch_core_key(x, shared, &win, e.detail, e.state.into(), down, repeat);
+		dispatch_core_key(shared, &win, e.detail, e.state.into(), down, repeat);
 	}
 }
 
 /// A key event another client sent (`XSendEvent`): types into the window it
 /// names, else the focused one, with the modifiers and layout of its state,
 /// which the keyboard's own state (the server's) does not reflect.
-fn sent_key(x: &Conn, shared: &Shared, e: &xproto::KeyPressEvent) {
+fn sent_key(shared: &Shared, e: &xproto::KeyPressEvent) {
 	let seat = &shared.seat;
 	let Some(win) = Conn::window_of(shared, e.event)
 		.or_else(|| seat.keyboard_focus.get().and_then(|id| shared.window(id)))
@@ -884,14 +836,12 @@ fn sent_key(x: &Conn, shared: &Shared, e: &xproto::KeyPressEvent) {
 		return;
 	};
 	let down = e.response_type & 0x7f == xproto::KEY_PRESS_EVENT;
-	dispatch_core_key(x, shared, &win, e.detail, e.state.into(), down, false);
+	dispatch_core_key(shared, &win, e.detail, e.state.into(), down, false);
 }
 
-/// Dispatches a core key directly or after XIM returned it. XIM sees the
-/// original server keycode; the window receives a canonical arrow only
-/// when the core mapping supplies one in place of the assumed evdev code.
+/// Dispatches a core key directly or after XIM returned it. Keep the
+/// server's index until the keyboard resolves its active group and level.
 pub(super) fn dispatch_core_key(
-	x: &Conn,
 	shared: &Shared,
 	win: &Win,
 	keycode: u8,
@@ -899,20 +849,9 @@ pub(super) fn dispatch_core_key(
 	down: bool,
 	repeat: bool,
 ) {
-	let arrow = x
-		.input
-		.core_keymap
-		.borrow()
-		.as_ref()
-		.and_then(|map| map.arrow(keycode));
-	with_core_state(shared, state, || {
-		if let Some((key, sym)) = arrow {
-			let code = keycodes::to_evdev(key.us_physical().0).expect("arrows have evdev codes");
-			win.key_with_symbol(code, key, sym, down, repeat);
-		} else if let Some(code) = u32::from(keycode).checked_sub(8) {
-			win.key(code, down, repeat);
-		}
-	});
+	if let Some(code) = u32::from(keycode).checked_sub(8) {
+		with_core_state(shared, state, || win.key(code, down, repeat));
+	}
 }
 
 /// Dispatches with a core event's effective modifiers and layout without
@@ -996,48 +935,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn core_arrows_follow_server_keycodes() {
-		let map = CoreKeymap {
-			first: 96,
-			width: 4,
-			syms:  vec![
-				keysyms::Right,
-				0,
-				keysyms::Right,
-				0,
-				keysyms::Left,
-				keysyms::Left,
-				0,
-				0,
-				keysyms::Down,
-				0,
-				0,
-				0,
-				keysyms::Up,
-				0,
-				keysyms::Up,
-				0,
-				keysyms::KP_Left,
-				keysyms::KP_4,
-				0,
-				0,
-				keysyms::Left,
-				0,
-				keysyms::a,
-				keysyms::A,
-			],
-		};
-		assert_eq!(map.arrow(96), Some((Key::Right, keysyms::Right)));
-		assert_eq!(map.arrow(97), Some((Key::Left, keysyms::Left)));
-		assert_eq!(map.arrow(98), Some((Key::Down, keysyms::Down)));
-		assert_eq!(map.arrow(99), Some((Key::Up, keysyms::Up)));
-		assert_eq!(map.arrow(100), None, "Num Lock still controls the keypad");
-		assert_eq!(map.arrow(101), None, "a layout level can still type text");
-		assert_eq!(map.arrow(95), None);
-		assert_eq!(map.arrow(102), None);
-	}
-
-	#[test]
 	fn only_the_matching_real_press_replaces_a_release_with_repeat() {
 		let release = xproto::KeyReleaseEvent {
 			response_type: xproto::KEY_RELEASE_EVENT,
@@ -1087,12 +984,8 @@ mod tests {
 
 	#[test]
 	fn scroll_deltas_count_from_the_last_value_in_notches() {
-		let input = Input {
-			version:     Some((2, 4)),
-			core_keymap: RefCell::new(None),
-			pointer:     2,
-			devices:     RefCell::new(HashMap::new()),
-		};
+		let input =
+			Input { version: Some((2, 4)), pointer: 2, devices: RefCell::new(HashMap::new()) };
 		input.devices.borrow_mut().insert(7, Scroller {
 			axes:     vec![
 				ScrollAxis { number: 2, horizontal: false, increment: 15.0, last: None },

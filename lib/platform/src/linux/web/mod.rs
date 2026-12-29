@@ -1277,6 +1277,18 @@ pub fn exposed(shared: &Shared, window: u32) {
 	}
 }
 
+/// X11: the server has drained a batch of pixels sent to a child window.
+pub fn uploaded(shared: &Shared, window: u32) {
+	for win in shared.all_windows() {
+		if let Some(web) = win.webviews.x11_window(window) {
+			if let Presenter::X11(present) = &mut *web.present.borrow_mut() {
+				present.uploaded();
+			}
+			return;
+		}
+	}
+}
+
 /// X11: the server finished reading shared-memory segment `seg` put into
 /// child window `window` of a page.
 pub fn put_done(shared: &Shared, window: u32, seg: u32) {

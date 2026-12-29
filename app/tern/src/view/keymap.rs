@@ -847,7 +847,15 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("apple:alt+cmd+i", Action::Run(Command::Devtools)),
 	("f12", Action::Run(Command::InspectPage)),
 	("f12", Action::Run(Command::LspGoToDefinition)),
-	("f12", Action::Run(Command::Devtools)),
+	// Keep the entire function row available to terminal programs on CentOS.
+	(
+		if crate::settings::CENTOS7_CORE {
+			"pc:ctrl+shift+f12"
+		} else {
+			"f12"
+		},
+		Action::Run(Command::Devtools),
+	),
 	("apple:cmd+,", Action::Run(Command::Preferences)),
 	("pc:ctrl+,", Action::Run(Command::Preferences)),
 	("pc:ctrl+shift+f2", Action::Run(Command::OpenConfig)),

@@ -125,6 +125,7 @@ x11rb::atom_manager! {
 		_KDE_NET_WM_BLUR_BEHIND_REGION,
 		RESOURCE_MANAGER,
 		STENCIL_TIME,
+		STENCIL_WEB_UPLOAD,
 	}
 }
 
@@ -188,46 +189,46 @@ pub struct Monitor {
 /// The X server connection and what the host tracks on it.
 pub struct Conn {
 	/// The connection.
-	pub xcb:         &'static XCBConnection,
+	pub xcb:               &'static XCBConnection,
 	/// The screen windows open on.
-	pub screen:      usize,
+	pub screen:            usize,
 	/// Its root window.
-	pub root:        Window,
+	pub root:              Window,
 	/// Interned atoms.
-	pub atoms:       Atoms,
+	pub atoms:             Atoms,
 	/// The screen's default visual.
-	pub opaque:      Visual,
+	pub opaque:            Visual,
 	/// A 32-bit visual with alpha, where the screen has one.
-	pub argb:        Option<Visual>,
+	pub argb:              Option<Visual>,
 	/// The clipboard and drag and drop.
-	pub data:        Data,
+	pub data:              Data,
 	/// Theme cursors.
-	pub cursors:     Cursors,
+	pub cursors:           Cursors,
 	/// The server's input protocol and device state.
-	pub input:       Input,
+	pub input:             Input,
 	/// The input method (XIM).
-	pub ime:         Ime,
+	pub ime:               Ime,
 	/// Device pixels per point (`Xft.dpi` / 96).
-	pub scale:       Cell<f64>,
+	pub scale:             Cell<f64>,
 	/// The monitors.
-	pub monitors:    RefCell<Vec<Monitor>>,
+	pub monitors:          RefCell<Vec<Monitor>>,
 	/// The window manager's work area (pixels), when it sets one.
-	pub workarea:    Cell<Option<[i32; 4]>>,
+	pub workarea:          Cell<Option<[i32; 4]>>,
 	/// The server time of the latest user input (focus, selections).
-	pub time:        Cell<u32>,
+	pub time:              Cell<u32>,
 	/// The SYNC extension answers resize requests.
-	pub sync:        bool,
+	pub sync:              bool,
 	/// The `MIT-SCREEN-SAVER` extension suspends blanking.
-	pub screensaver: bool,
+	pub screensaver:       bool,
 	/// The SHAPE extension sets input shapes (click-through windows).
-	pub shape:       bool,
+	pub shape:             bool,
 	/// The compatibility package paces software uploads on servers without
 	/// Present.
-	wire_paced:      bool,
+	pub(super) wire_paced: bool,
 	/// Events read while waiting for another one ([`Conn::wait_for`]).
-	backlog:         RefCell<VecDeque<Event>>,
+	backlog:               RefCell<VecDeque<Event>>,
 	/// Atoms interned by name after start ([`Conn::atom`]).
-	interned:        RefCell<HashMap<String, u32>>,
+	interned:              RefCell<HashMap<String, u32>>,
 }
 
 impl Conn {
@@ -236,6 +237,23 @@ impl Conn {
 		let setup = xcb.setup();
 		let roots = &setup.roots[screen];
 		let root = roots.root;
+		// Send the independent extension queries with the atom batch instead
+		// of stalling startup for a round trip per extension on a remote X
+		// server.
+		for extension in [
+			sync::X11_EXTENSION_NAME,
+			screensaver::X11_EXTENSION_NAME,
+			x11rb::protocol::shape::X11_EXTENSION_NAME,
+			x11rb::protocol::xinput::X11_EXTENSION_NAME,
+			x11rb::protocol::xkb::X11_EXTENSION_NAME,
+			x11rb::protocol::render::X11_EXTENSION_NAME,
+			randr::X11_EXTENSION_NAME,
+		] {
+			let _ = xcb.prefetch_extension_information(extension);
+		}
+		let present = (Centos7Mode::current() != Centos7Mode::Safe)
+			.then(|| xcb.query_extension(b"Present").ok())
+			.flatten();
 		let atoms = Atoms::new(xcb)
 			.map_err(|err| format!("cannot intern atoms: {err}"))?
 			.reply()
@@ -283,12 +301,9 @@ impl Conn {
 			.ok()
 			.flatten()
 			.is_some();
-		let wire_paced = Centos7Mode::current() != Centos7Mode::Safe
-			&& xcb
-				.query_extension(b"Present")
-				.ok()
-				.and_then(|cookie| cookie.reply().ok())
-				.is_some_and(|reply| !reply.present);
+		let wire_paced = present
+			.and_then(|cookie| cookie.reply().ok())
+			.is_some_and(|reply| !reply.present);
 		let input = Input::new(xcb, root)?;
 		let x = Self {
 			xcb,
@@ -494,20 +509,22 @@ impl Conn {
 
 	/// Re-reads the window manager's work area of the current desktop.
 	fn read_workarea(&self) {
-		let cardinals = |atom| {
+		let cardinals = |atom, count| {
 			self
 				.xcb
-				.get_property(false, self.root, atom, AtomEnum::CARDINAL, 0, 1024)
+				.get_property(false, self.root, atom, AtomEnum::CARDINAL, 0, count)
 				.ok()
-				.and_then(|cookie| cookie.reply().ok())
-				.and_then(|reply| reply.value32().map(Iterator::collect::<Vec<u32>>))
 		};
-		let desktop = cardinals(self.atoms._NET_CURRENT_DESKTOP)
-			.and_then(|d| d.first().copied())
+		let desktop = cardinals(self.atoms._NET_CURRENT_DESKTOP, 1);
+		let areas = cardinals(self.atoms._NET_WORKAREA, 1024);
+		let desktop = desktop
+			.and_then(|cookie| cookie.reply().ok())
+			.and_then(|reply| reply.value32()?.next())
 			.unwrap_or(0) as usize;
-		let area = cardinals(self.atoms._NET_WORKAREA).and_then(|areas| {
-			let area = areas.get(desktop * 4..desktop * 4 + 4)?;
-			Some([area[0] as i32, area[1] as i32, area[2] as i32, area[3] as i32])
+		let area = areas.and_then(|cookie| {
+			let reply = cookie.reply().ok()?;
+			let mut area = reply.value32()?.skip(desktop * 4);
+			Some([area.next()? as i32, area.next()? as i32, area.next()? as i32, area.next()? as i32])
 		});
 		self.workarea.set(area);
 	}
@@ -603,6 +620,13 @@ impl Conn {
 		} else {
 			(event, false)
 		};
+		#[cfg(feature = "webview")]
+		if let Event::ClientMessage(e) = &event
+			&& e.type_ == self.atoms.STENCIL_WEB_UPLOAD
+		{
+			web::uploaded(shared, e.window);
+			return;
+		}
 		if self.data.handle(self, shared, &event) {
 			return;
 		}
@@ -738,20 +762,23 @@ fn read_scale(xcb: &XCBConnection) -> f64 {
 /// `RandR`'s monitors with the refresh rates of the CRTCs showing them; the
 /// whole screen at 60 Hz without `RandR` 1.5.
 fn monitors(xcb: &XCBConnection, root: Window) -> Vec<Monitor> {
-	let crtcs: Vec<([i32; 4], f64)> = xcb
-		.randr_get_screen_resources_current(root)
-		.ok()
+	let resources = xcb.randr_get_screen_resources_current(root).ok();
+	let displays = xcb.randr_get_monitors(root, true).ok();
+	let crtcs: Vec<([i32; 4], f64)> = resources
 		.and_then(|cookie| cookie.reply().ok())
 		.map_or_default(|resources| {
-			resources
+			let requests: Vec<_> = resources
 				.crtcs
 				.iter()
 				.filter_map(|&crtc| {
-					let info = xcb
-						.randr_get_crtc_info(crtc, resources.config_timestamp)
-						.ok()?
-						.reply()
-						.ok()?;
+					xcb.randr_get_crtc_info(crtc, resources.config_timestamp)
+						.ok()
+				})
+				.collect();
+			requests
+				.into_iter()
+				.filter_map(|cookie| {
+					let info = cookie.reply().ok()?;
 					let mode = resources.modes.iter().find(|m| m.id == info.mode)?;
 					let dots = f64::from(mode.htotal) * f64::from(mode.vtotal);
 					let refresh = if dots > 0.0 {
@@ -776,9 +803,7 @@ fn monitors(xcb: &XCBConnection, root: Window) -> Vec<Monitor> {
 			.map(|(_, refresh)| *refresh)
 			.fold(0.0, f64::max)
 	};
-	let mut monitors: Vec<Monitor> = xcb
-		.randr_get_monitors(root, true)
-		.ok()
+	let mut monitors: Vec<Monitor> = displays
 		.and_then(|cookie| cookie.reply().ok())
 		.map_or_default(|reply| {
 			reply

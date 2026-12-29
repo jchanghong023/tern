@@ -200,7 +200,12 @@ add_library() {
 consumer='Tern Vulkan/X11/xkb runtime'
 add_library libvulkan.so.1 "$loader/lib"
 add_library libvulkan_lvp.so "$mesa/lib"
-for soname in libxcb.so.1 libX11.so.6 libxkbcommon.so.0 libxkbcommon-x11.so.0; do add_library "$soname"; done
+add_library libX11.so.6
+# EL7's libxkbcommon-x11 resolves keymap atom names serially on a keyboard
+# change. Pin the batching implementation and its matching XCB transport.
+for soname in libxcb.so.1 libxcb-xkb.so.1 libxkbcommon.so.0 libxkbcommon-x11.so.0; do
+    add_library "$soname" "$driver/lib"
+done
 for ((i=0; i<${#queue[@]}; i++)); do
     file=${queue[i]}
     consumer=${file#"$stage/"}

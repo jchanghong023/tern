@@ -311,7 +311,10 @@ fn directory(cwd: &Path, env: &[(OsString, OsString)]) -> PathBuf {
 	if cwd.is_dir() {
 		return cwd.to_path_buf();
 	}
-	variable(env, "HOME")
+	// tcsh's startup lookup temporarily uses the integration directory as
+	// HOME. It must never become the working directory of a restored pane.
+	variable(env, crate::shell::TCSH_HOME)
+		.or_else(|| variable(env, "HOME"))
 		.map(PathBuf::from)
 		.filter(|home| home.is_dir())
 		.unwrap_or_else(|| PathBuf::from("/"))

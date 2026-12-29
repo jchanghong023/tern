@@ -31,13 +31,15 @@ sha256sum -c "${bundle}.tar.gz.sha256" && \
 
 The bundle loads private libraries and uses Mesa Lavapipe for CPU rendering. It uses the host's glibc and X11 display; it does not install system libraries. This is an unofficial build and does not auto-update.
 
-The bundled X11 compose and locale tables come from the pinned CentOS 7 `libX11-common-1.6.7-5.el7_9.noarch.rpm` to match the bundled `libxkbcommon`. Tables that include the shared Compose rules use `%S` to resolve them inside the bundle, not under the host's `/usr/share/X11/locale`; language-specific rules are preserved. The bundle also aliases `C.utf8` to `en_US.UTF-8` so Compose and dead keys work with `LANG=C.utf8`. The RPM attribution and license notices are recorded under `provenance/centos7/` and `licenses/centos7/`; the remaining host noarch data is the DejaVu fallback font listed in `provenance/noarch-data.tsv`.
+The private `libxkbcommon` and `libxkbcommon-x11` 1.13.1 read the server's keyboard layout in batches, reducing waits on remote displays at startup and when the keyboard changes. No system upgrade is needed. The X11 compose and locale tables still come from the pinned CentOS 7 `libX11-common-1.6.7-5.el7_9.noarch.rpm`. Shared Compose rules use `%S` to resolve inside the bundle, not under the host's `/usr/share/X11/locale`; language-specific rules are preserved. The bundle aliases `C.utf8` to `en_US.UTF-8` so Compose and dead keys work with `LANG=C.utf8`. Library and RPM notices are under `licenses/driver/` and `licenses/centos7/`; the DejaVu fallback font is listed in `provenance/noarch-data.tsv`.
 
 ### Browser blocks
 
 The bundle includes precompiled ABKit 0.2.11 for musl and its private runtime. Open a browser block in Tern and use the usual split controls to place it alongside a terminal or another block. The archive can be installed and launched offline, but websites still need network access.
 
 The browser runs with the ordinary user's permissions, without root. It has no process sandbox and does not require user namespaces or bubblewrap; visit only trusted content. If ABHost is missing or fails, the browser reports an error rather than falling back to an in-process engine. Existing system HTTP(S) proxy settings are preserved; custom proxies for individual pages are not supported in this bundle. Browser operation on the target CentOS systems has not yet been verified.
+
+When an older X11 server lacks Present and cannot share memory, adaptive and fast send changed page regions in small batches. A slow page can catch up progressively while the terminal beside it remains available. Safe keeps full-page uploads.
 
 ### Choose a launch mode
 
@@ -59,9 +61,11 @@ Tern's built-in language services (LSP) are unavailable in all three modes. Olde
 
 Files and Explorer do not show live Git status in any launch mode. Explicit Git views, manual Git actions, editor change markers, and automatic fetching are unchanged.
 
-### Diagnose a slow or blank display
+### Diagnose display and keyboard issues
 
-Run `./diagnose.csh` from the extracted directory to see CPU availability and sampled load, memory and swap, and available X11 details such as screen geometry, extensions, maximum request size, and request round-trip time. It does not launch Tern, collect terminal contents or upload a report. Optional probes are marked unavailable when their host tools or the configured display cannot be used. To save a local copy, run `./diagnose.csh > tern-diagnose.txt` and review it before sharing.
+Run `./diagnose.csh` from the extracted directory for CPU and memory usage, X11 geometry and latency, XInput and XKB versions, and the special keys advertised by the server. It tests editing and history bindings in a clean tcsh without loading your startup files. This does not launch Tern, read your keystrokes or history, or upload a report. Missing tools and unavailable displays are reported separately. To save a copy, run `./diagnose.csh > tern-diagnose.txt` and review it before sharing.
+
+The script infers the keyboard mode from server capabilities. To check the mapping actually loaded in Tern, copy diagnostics from the sidebar's input method menu. `server-XKB` and `server-core` use the X server's map; `local-XKB` and `built-in-US` indicate a local fallback.
 
 If adaptive or fast causes trouble, first quit Tern normally and retry with `run-safe.csh`. If troubleshooting calls for a previous archive, extract it alongside this one and use its original `run.csh` after quitting the current GUI; do not overwrite either bundle or delete your settings.
 
@@ -79,9 +83,15 @@ This costs roughly `width x height x 4` bytes for the client cache plus a simila
 
 The separate input fallback in this package uses traditional X11 input when the server lacks XI2.2. Behavior on XI2.2 and newer servers is unchanged. Touch, fine scrolling and other XI features are limited, and Chinese input depends on XIM. The old WSL run below predates the Mesa fix and does not validate these fallbacks on the company Exceed server. Native Linux 3.10 has not been tested.
 
-Not yet re-checked on the company Exceed server: arrow keys are now read from the server's core keyboard map when XKB is absent, Files/Explorer file opening no longer blocks the window while a slow path resolves (late results are dropped), and a first launch uses lighter defaults (CPU rendering, lower frame rate, reduced motion) without changing saved settings.
+Without usable XKB, the legacy input fallback follows the server's keyboard and modifier maps, including printable keys, navigation, F1–F12, Shift+Tab and Num Lock. Ctrl+Insert copies and Shift+Insert pastes. In the CentOS bundle, F12 goes to terminal programs and Ctrl+Shift+F12 opens Tern's developer tools. In a browser block F12 still opens the page inspector.
 
-The bundled compose table now comes from CentOS 7 `libX11-common` instead of the Ubuntu host's `libx11-data`, with `C.utf8` aliased to `en_US.UTF-8` in `locale.alias`, so the dead_hamza compose rules unsupported by the bundled `libxkbcommon` are no longer loaded at startup. This changes only compose-key data; XKB keymap reading and its layout fallback are unchanged.
+At an integrated shell prompt, Shift+Home and Shift+End select from the cursor to the start or end of the command line, including soft wraps. Full-screen programs such as Vim receive the original key combinations instead.
+
+Interactive tcsh sessions support Home and End, Ctrl+Left and Ctrl+Right to move by word, Ctrl+Backspace and Ctrl+Delete to delete by word, and Delete to remove the next character. Shift+Tab cycles backward through completions. Type a prefix and press Up or Down to search history, or use Ctrl+R to search backward. Your startup files can override these bindings.
+
+Tern tracks the current directory and command status without editing `.tcshrc`, `.cshrc` or `.login`. Because tcsh has no alternate startup-file option, system-wide startup scripts may see a temporary home directory; user startup files run with the real home. `tcsh -f` skips startup files and integration.
+
+Not yet re-checked on the company Exceed server: these keyboard mappings, opening files from slow folders in Files/Explorer without blocking the window, and lighter first-launch defaults (CPU rendering, lower frame rate, reduced motion) that leave saved settings unchanged.
 
 ## Prior WSL run (Tern v1.0.4)
 

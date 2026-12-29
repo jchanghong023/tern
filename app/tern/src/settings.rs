@@ -54,8 +54,8 @@ const FILE: &str = "settings.json";
 /// Environment variable that relocates the config directory.
 pub const CONFIG_DIR_ENV: &str = "TERN_CONFIG_DIR";
 
-/// Whether to use the CentOS 7 X11 build's lightweight defaults.
-const CENTOS7_CORE: bool = option_env!("TERN_CENTOS7_X11_CORE").is_some();
+/// Whether to use the CentOS 7 X11 build's defaults.
+pub(crate) const CENTOS7_CORE: bool = option_env!("TERN_CENTOS7_X11_CORE").is_some();
 
 /// Whether the package is using its responsive rendering policy.
 fn centos7_responsive_defaults() -> bool {
