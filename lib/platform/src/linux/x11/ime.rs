@@ -10,9 +10,9 @@
 //! `xim` crate's client is built on x11rb 0.13 and decodes only the UTF-8
 //! segments of compound text, which `ibus-x11` sends CJK text without.)
 //!
-//! Nothing happens until a text field is focused. Without `XMODIFIERS` (or
-//! with `@im=none`) this is inert and keys go straight to xkbcommon (compose
-//! and dead keys included). With one, the first focused field connects to
+//! Nothing happens until a text field is focused. Without `XMODIFIERS`
+//! keys go straight to xkbcommon unless the user explicitly connects to
+//! IBus; `@im=none` always stays off. The first focused field connects to
 //! the server listed in the root's `XIM_SERVERS`, opens the input method,
 //! picks an on-the-spot style when offered (`XIMPreeditCallbacks`, else
 //! over-the-spot) and creates an input context per window. While a window
@@ -29,16 +29,17 @@
 //! the context; text the server sends a context without focus is dropped.
 //! A server that goes away (its windows are destroyed) or stops answering
 //! (several key presses without a message for a second) is dropped and the
-//! keys it left unanswered are typed directly, until a window gains keyboard
-//! focus again or an input method registers in `XIM_SERVERS` (a server not
-//! found is looked for again the same way). Trigger keys (XIM's dynamic event
+//! keys it left unanswered are typed directly. Retry even without another
+//! focus or registration event; those events skip the backoff. The optional
+//! engine name comes from the desktop, never from keys or preedit.
+//! Trigger keys (XIM's dynamic event
 //! flow) are not used: every key goes to the server, which the input
 //! methods still served over XIM handle.
 
 use std::{
-	cell::RefCell,
+	cell::{Cell, OnceCell, RefCell},
 	collections::VecDeque,
-	time::{Duration, Instant},
+	sync::Arc,
 };
 
 use encoding_rs::Encoding;
@@ -54,16 +55,23 @@ use x11rb::{
 	wrapper::ConnectionExt as _,
 };
 
-use super::Conn;
-use crate::linux::{shared::Shared, window::Win};
+use super::{Conn, engine};
+use crate::linux::{
+	now,
+	shared::{Message, Shared},
+	window::Win,
+};
 
 // XIM requests (major opcodes).
 const CONNECT: u8 = 1;
 const CONNECT_REPLY: u8 = 2;
 const DISCONNECT: u8 = 3;
+const DISCONNECT_REPLY: u8 = 4;
 const ERROR: u8 = 20;
 const OPEN: u8 = 30;
 const OPEN_REPLY: u8 = 31;
+const CLOSE: u8 = 32;
+const CLOSE_REPLY: u8 = 33;
 const REGISTER_TRIGGERKEYS: u8 = 34;
 const SET_EVENT_MASK: u8 = 37;
 const ENCODING_NEGOTIATION: u8 = 38;
@@ -73,6 +81,7 @@ const GET_IM_VALUES_REPLY: u8 = 45;
 const CREATE_IC: u8 = 50;
 const CREATE_IC_REPLY: u8 = 51;
 const DESTROY_IC: u8 = 52;
+const DESTROY_IC_REPLY: u8 = 53;
 const SET_IC_VALUES: u8 = 54;
 const SET_IC_FOCUS: u8 = 58;
 const UNSET_IC_FOCUS: u8 = 59;
@@ -81,6 +90,7 @@ const SYNC: u8 = 61;
 const SYNC_REPLY: u8 = 62;
 const COMMIT: u8 = 63;
 const RESET_IC: u8 = 64;
+const RESET_IC_REPLY: u8 = 65;
 const PREEDIT_START: u8 = 73;
 const PREEDIT_START_REPLY: u8 = 74;
 const PREEDIT_DRAW: u8 = 75;
@@ -134,31 +144,156 @@ const SENT: usize = 64;
 /// counts as stuck.
 const UNANSWERED: usize = 4;
 /// See [`UNANSWERED`].
-const SILENCE: Duration = Duration::from_secs(1);
+const SILENCE: f64 = 1.0;
+/// A lost handshake or create-context reply must not strand later requests.
+const NEGOTIATION: f64 = 4.0;
+
+/// Whether this window can use its X11 input method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XimState {
+	/// No input method selected in the environment.
+	NotConfigured,
+	/// Input methods are turned off for this field.
+	Disabled,
+	/// Waiting for a focused text field.
+	Idle,
+	/// Negotiating with the server or making an input context.
+	Connecting,
+	/// No server currently owns the selection.
+	Unavailable,
+	/// A request or the keyboard stream stopped getting replies.
+	TimedOut,
+	/// Retrying a rejected or broken connection.
+	Retrying,
+	/// The server has a usable input context.
+	Connected,
+}
+
+/// Non-textual input method information for a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XimStatus {
+	/// Availability of the input method.
+	pub state:  XimState,
+	/// Selected engine, if reported by the focused desktop input method.
+	pub engine: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+	Missing,
+	Transport,
+	OwnerChanged,
+	Disconnected,
+	Timeout,
+	Unanswered,
+	Rejected,
+}
 
 /// The connection to the XIM server and the windows' input contexts.
 pub struct Ime {
-	/// The server `XMODIFIERS` names; `None` leaves keys to xkbcommon.
-	server: Option<String>,
+	/// Set by XMODIFIERS or by explicitly connecting to IBus from the app.
+	server:   OnceCell<String>,
+	/// Respect an explicit @im=none even when IBus is running.
+	disabled: bool,
 	/// The connection and what it serves.
-	state:  RefCell<State>,
+	state:    RefCell<State>,
+	/// Wake observers on transitions, not per caret move or key.
+	reported: Cell<Option<(Option<Window>, Option<Window>, XimState)>>,
 }
 
 /// What [`Ime`] tracks.
 #[derive(Default)]
 struct State {
 	/// The connection, from the first focused field on.
-	session: Option<Session>,
-	/// No server of that name answered, or it stopped answering: wait for
-	/// `XIM_SERVERS` to change or a window to gain keyboard focus.
-	absent:  bool,
+	session:      Option<Session>,
+	/// An OPEN with no reply has no IM id to close. Keep its transport
+	/// until the replacement has a distinct id (IBus recycles them).
+	retiring:     Option<Link>,
+	/// Leave the old reply window alive while the server drains its work.
+	closing:      Option<Closing>,
+	/// When another connection attempt may be made, even without a focus change.
+	retry:        Option<f64>,
+	/// Handshake or oldest pending context creation deadline.
+	pending:      Option<f64>,
+	/// Consecutive failures since a context was made.
+	failures:     u32,
+	/// Diagnostic history survives a successful reconnect.
+	attempts:     u64,
+	last_failure: Option<(Failure, Option<Stage>, f64)>,
+	last_error:   Option<u16>,
+	/// Dropping the observer cancels its outstanding desktop queries.
+	observer:     Option<engine::Observer>,
+	/// The field that sent the pending events, not its moving caret.
+	element:      u64,
 	/// The window with keyboard focus, as last synced.
-	focused: Option<Window>,
+	focused:      Option<Window>,
 	/// The window whose field takes text (focused, with a caret) and the
 	/// spot under the caret in its pixels.
-	target:  Option<(Window, [i16; 2])>,
+	target:       Option<(Window, [i16; 2])>,
 	/// The keyboard's state as XKB last reported it.
-	xkb:     Option<XkbState>,
+	xkb:          Option<XkbState>,
+}
+
+/// The old connection finishes asynchronously. In particular an XIM server
+/// may still be drawing preedit when the user asks to reconnect.
+struct Closing {
+	link:     Link,
+	deadline: f64,
+	/// Focused context being reset, or last context being destroyed.
+	context:  Option<(u16, u16)>,
+}
+
+impl Closing {
+	/// Only teardown replies count. Never route late input to the new field.
+	fn received(&mut self, x: &Conn, e: &ClientMessageEvent) -> bool {
+		let link = &mut self.link;
+		if link.comm == x11rb::NONE {
+			return e.type_ == link.xconnect;
+		}
+		if e.type_ != link.protocol {
+			return false;
+		}
+		let data = match e.format {
+			8 => e.data.as_data8(),
+			32 => {
+				let [len, prop, ..] = e.data.as_data32();
+				let bytes = read_property(x, link.client, prop, len as usize);
+				let mut data = [0; CLIENT_MESSAGE_BYTES];
+				let keep = data.len().min(bytes.len());
+				data[..keep].copy_from_slice(&bytes[..keep]);
+				data
+			},
+			_ => return false,
+		};
+		match data[0] {
+			RESET_IC_REPLY | DESTROY_IC_REPLY => {
+				let Some((im, id)) = self.context else {
+					return false;
+				};
+				if u16::from_ne_bytes([data[4], data[5]]) != im
+					|| u16::from_ne_bytes([data[6], data[7]]) != id
+				{
+					return false;
+				}
+				if data[0] == RESET_IC_REPLY {
+					let buf = link.start(DESTROY_IC);
+					put16(buf, im);
+					put16(buf, id);
+				} else {
+					self.context = None;
+					put16(link.start(CLOSE), im);
+				}
+				link.send(x);
+			},
+			CLOSE_REPLY => {
+				link.start(DISCONNECT);
+				link.send(x);
+			},
+			DISCONNECT_REPLY => return true,
+			_ => {},
+		}
+		false
+	}
 }
 
 /// The keyboard's modifiers and layout as XKB reports them.
@@ -210,8 +345,10 @@ struct Session {
 	unanswered: usize,
 	/// Presses among them.
 	presses:    usize,
-	/// When the first of them went out.
-	silent:     Option<Instant>,
+	/// When the unanswered presses reached the liveness threshold.
+	silent:     Option<f64>,
+	/// Deadline for a liveness check after a burst of consumed keys.
+	probe:      Option<f64>,
 }
 
 /// The X transport of a session: client messages and window properties.
@@ -261,8 +398,6 @@ struct Context {
 	window:      Window,
 	/// The context's id, once the server made it.
 	id:          Option<u16>,
-	/// The server refused to make it.
-	failed:      bool,
 	/// The server was told it has focus.
 	focused:     bool,
 	/// The spot the server was told.
@@ -312,23 +447,270 @@ enum Action {
 	},
 }
 
+impl State {
+	fn phase(&self) -> XimState {
+		if self.retry.is_some() {
+			return match self.last_failure {
+				Some((Failure::Missing | Failure::Disconnected, ..)) => XimState::Unavailable,
+				Some((Failure::Timeout | Failure::Unanswered, ..)) => XimState::TimedOut,
+				_ => XimState::Retrying,
+			};
+		}
+		let Some(session) = &self.session else {
+			return XimState::Idle;
+		};
+		if session.stage != Stage::Ready
+			|| self.target.is_some() && !session.contexts.iter().any(|c| c.focused)
+		{
+			XimState::Connecting
+		} else {
+			XimState::Connected
+		}
+	}
+
+	fn due(&self) -> Option<f64> {
+		self.target?;
+		let keys = self.session.as_ref().and_then(Session::key_deadline);
+		match (self.retry.or(self.pending), keys) {
+			(Some(a), Some(b)) => Some(a.min(b)),
+			(a, b) => a.or(b),
+		}
+	}
+
+	fn finish_close(&mut self, x: &Conn) {
+		if let Some(mut old) = self.closing.take() {
+			if let Some((im, _)) = old.context {
+				put16(old.link.start(CLOSE), im);
+				old.link.send(x);
+			}
+			let _ = x.xcb.destroy_window(old.link.client);
+		}
+	}
+
+	fn failed(&mut self, reason: Failure, at: f64) {
+		self.last_failure = Some((reason, self.session.as_ref().map(|s| s.stage), at));
+		self.pending = None;
+		self.retry = Some(at + 0.5 * f64::from(1u32 << self.failures.min(5)));
+		self.failures = self.failures.saturating_add(1);
+	}
+
+	fn set_target(&mut self, target: Option<(Window, [i16; 2])>, element: u64) {
+		if (self.target.map(|t| t.0), self.element) != (target.map(|t| t.0), element)
+			&& let Some(session) = &mut self.session
+		{
+			// Never replay a stalled key into the next field or window.
+			session.answered();
+			session.sent.clear();
+		}
+		self.target = target;
+		self.element = element;
+	}
+}
+
 impl Ime {
 	/// No connection yet; the server's name from `XMODIFIERS`.
 	pub fn new() -> Self {
-		let server = std::env::var("XMODIFIERS")
-			.ok()
-			.and_then(|value| server_name(&value));
-		if let Some(server) = &server {
-			tracing::debug!(server, "XIM server named");
+		let modifiers = std::env::var("XMODIFIERS").unwrap_or_default();
+		let server = OnceCell::new();
+		if let Some(name) = server_name(&modifiers) {
+			tracing::debug!(server = name, "XIM server named");
+			let _ = server.set(name);
 		}
-		Self { server, state: RefCell::new(State::default()) }
+		Self {
+			disabled: modifiers.split('@').any(|part| part.trim() == "im=none"),
+			server,
+			state: RefCell::new(State::default()),
+			reported: Cell::new(None),
+		}
+	}
+
+	fn server(&self) -> Option<&str> {
+		self.server.get().map(String::as_str)
+	}
+
+	/// Observe IBus only for the visible, focused window. Never query an
+	/// unrelated desktop engine when another XIM server was selected.
+	pub fn status(&self, win: &Win, window: Window, observe: bool) -> Option<XimStatus> {
+		if self.server().is_some_and(|name| name != "ibus") {
+			return None;
+		}
+		let mut state = self.state.borrow_mut();
+		let phase = if self.disabled || !win.ime.get() {
+			XimState::Disabled
+		} else if self.server().is_none() {
+			XimState::NotConfigured
+		} else {
+			state.phase()
+		};
+		let focused = state.focused == Some(window);
+		let engine = if focused && observe && matches!(phase, XimState::Connected | XimState::Idle) {
+			state
+				.observer
+				.get_or_insert_with(|| engine::Observer::start(win))
+				.name()
+		} else {
+			if focused {
+				state.observer = None;
+			}
+			None
+		};
+		Some(XimStatus { state: phase, engine })
+	}
+
+	/// Only metadata: no field contents, keycodes, preedit or commits.
+	pub fn diagnostics(&self, x: &Conn, win: &Win, window: Window) -> String {
+		let state = self.state.borrow();
+		let session = state.session.as_ref();
+		let context = session.and_then(|s| s.contexts.iter().find(|c| c.window == window));
+		let at = now();
+		let age = |since: f64| (at - since).max(0.0).round() as u64;
+		let failure = state
+			.last_failure
+			.map(|(why, stage, since)| (why, stage, age(since)));
+		let engine = state.observer.as_ref().and_then(engine::Observer::name);
+		format!(
+			"X11 input={} locale={:?} server={:?} engine={:?}\nenabled={} keyboard_focus={} caret={} \
+			 target={} stage={:?}\ncontext={} focused={} preedit={} forward_mask={:?} \
+			 unanswered={}\nattempts={} consecutive_failures={} last_failure_stage_age_s={failure:?} \
+			 last_xim_error={:?} retry_ms={:?}",
+			if x.input.uses_xi2() { "XI2" } else { "core" },
+			locale(),
+			self.server(),
+			engine,
+			!self.disabled && win.ime.get(),
+			win.shared.seat.keyboard_focus.get() == Some(win.id),
+			win.caret.get().is_some(),
+			state.target.is_some_and(|t| t.0 == window),
+			session.map(|s| s.stage),
+			context.is_some_and(|c| c.id.is_some()),
+			context.is_some_and(|c| c.focused),
+			context.is_some_and(|c| !c.preedit.is_empty()),
+			context.map(|c| c.forward),
+			session.map_or(0, |s| s.presses),
+			state.attempts,
+			state.failures,
+			state.last_error,
+			state
+				.retry
+				.map(|t| ((t - at).max(0.0) * 1000.0).round() as u64),
+		)
+	}
+
+	/// Reset only this client's connection, never the shared input method.
+	pub fn reconnect(&self, x: &Conn, shared: &Shared) {
+		if self.disabled || self.server().is_some_and(|name| name != "ibus") {
+			return;
+		}
+		// A desktop launcher can omit XMODIFIERS. Only a user request opts
+		// this process in; leave the environment and other apps untouched.
+		if self.server().is_none() {
+			let _ = self.server.set("ibus".into());
+			if let Some(win) = shared
+				.seat
+				.keyboard_focus
+				.get()
+				.and_then(|id| shared.window(id))
+			{
+				win.sync_text_input();
+			}
+			return;
+		}
+		let mut actions = Vec::new();
+		{
+			let mut state = self.state.borrow_mut();
+			close(x, &mut state, true, &mut actions);
+			state.failures = 0;
+			state.retry = None;
+			self.reconcile(x, &mut state);
+		}
+		self.run(x, shared, actions);
+	}
+
+	/// Release server-side contexts before the process drops its X connection.
+	pub fn shutdown(&self, x: &Conn) {
+		let mut state = self.state.borrow_mut();
+		close(x, &mut state, true, &mut Vec::new());
+		if let Some(old) = state.retiring.take() {
+			old.disconnect(x, &mut state);
+		}
+	}
+
+	/// The next time the X event loop must wake, on its monotonic clock.
+	pub fn due(&self) -> Option<f64> {
+		let state = self.state.borrow();
+		let due = state.due();
+		match &state.closing {
+			Some(old) => Some(due.map_or(old.deadline, |at| at.min(old.deadline))),
+			None => due,
+		}
+	}
+
+	/// Runs after draining X events, so a queued reply wins over a timeout.
+	/// Returns whether a deadline ran and the loop must flush before sleeping.
+	pub fn service(&self, x: &Conn, shared: &Shared) -> bool {
+		if self.server().is_none() {
+			return false;
+		}
+		let mut actions = Vec::new();
+		let mut state = self.state.borrow_mut();
+		let mut serviced = false;
+		if state
+			.closing
+			.as_ref()
+			.is_some_and(|old| old.deadline <= now())
+		{
+			state.finish_close(x);
+			serviced = true;
+		}
+		if let Some(due) = state.due() {
+			let at = now();
+			if due <= at {
+				serviced = true;
+				if state.retry.take().is_some() {
+					self.reconcile(x, &mut state);
+				} else if state.pending.is_some_and(|deadline| deadline <= at) {
+					state.failed(Failure::Timeout, at);
+					close(x, &mut state, true, &mut actions);
+				} else if let Some(session) = &mut state.session {
+					if session.probe.is_some() {
+						let skip = session.sent.len() - session.unanswered;
+						let keys = session.sent.split_off(skip);
+						state.failed(Failure::Unanswered, at);
+						close(x, &mut state, true, &mut actions);
+						actions.extend(keys.into_iter().map(Action::Key));
+					} else if let Some(ic) = session
+						.contexts
+						.iter()
+						.find(|c| c.focused)
+						.and_then(|c| c.id)
+					{
+						// Consuming a key need not send anything back. Check that the
+						// server is alive before treating those keys as unhandled.
+						let buf = session.link.start(SYNC);
+						put16(buf, session.im);
+						put16(buf, ic);
+						session.link.send(x);
+						session.probe = Some(at + SILENCE);
+					}
+				}
+			}
+		}
+		let phase = Some((state.focused, state.target.map(|t| t.0), state.phase()));
+		drop(state);
+		self.run(x, shared, actions);
+		if self.reported.replace(phase) != phase {
+			for win in shared.all_windows() {
+				shared.waker.send(Message::Wake(win.id));
+			}
+		}
+		serviced
 	}
 
 	/// Handles `event` when it is the input method's: its messages, its
 	/// windows going away, `XIM_SERVERS` changing; notes the keyboard state.
 	/// Whether it was consumed.
 	pub fn handle(&self, x: &Conn, shared: &Shared, event: &Event) -> bool {
-		if self.server.is_none() {
+		if self.server().is_none() {
 			return false;
 		}
 		let mut actions = Vec::new();
@@ -347,7 +729,7 @@ impl Ime {
 			},
 			Event::PropertyNotify(e) if e.window == x.root => {
 				if e.atom == x.atom("XIM_SERVERS") {
-					self.servers_changed(x);
+					self.servers_changed(x, &mut actions);
 				}
 				false
 			},
@@ -363,7 +745,7 @@ impl Ime {
 	/// while it has keyboard focus, a caret and the input method on, else
 	/// unfocuses and resets it.
 	pub fn sync_text_input(&self, x: &Conn, win: &Win, window: Window) {
-		if self.server.is_none() {
+		if self.server().is_none() {
 			return;
 		}
 		let focused = win.shared.seat.keyboard_focus.get() == Some(win.id);
@@ -375,33 +757,22 @@ impl Ime {
 			.map(|caret| [pixel(caret.x * scale), pixel((caret.y + caret.h) * scale)]);
 		let mut state = self.state.borrow_mut();
 		if focused && state.focused != Some(window) {
-			// Gaining focus retries a server given up on (one that stopped
-			// answering, or was not there yet): Fcitx 5 keeps serving without
-			// registering again, so waiting for `XIM_SERVERS` alone would
-			// leave input methods off until the app restarts.
 			state.focused = Some(window);
-			state.absent = false;
+			state.observer = None;
+			state.retry = None;
 		} else if !focused && state.focused == Some(window) {
 			state.focused = None;
+			state.observer = None;
 		}
-		match spot {
-			Some(spot) => state.target = Some((window, spot)),
-			None if state.target.is_some_and(|(target, _)| target == window) => state.target = None,
-			None => {},
+		if focused || state.target.is_some_and(|t| t.0 == window) {
+			state.set_target(spot.map(|spot| (window, spot)), win.input_element.get());
 		}
 		self.reconcile(x, &mut state);
 	}
 
 	/// Converts an XI2 key to the core event XIM expects.
-	pub fn filter_key(
-		&self,
-		x: &Conn,
-		shared: &Shared,
-		e: &xinput::KeyPressEvent,
-		down: bool,
-		repeat: bool,
-	) -> bool {
-		self.forward_key(x, shared, e.event, down, repeat, || xproto::KeyPressEvent {
+	pub fn filter_key(&self, x: &Conn, e: &xinput::KeyPressEvent, down: bool, repeat: bool) -> bool {
+		self.forward_key(x, e.event, down, repeat, || xproto::KeyPressEvent {
 			response_type: if down {
 				xproto::KEY_PRESS_EVENT
 			} else {
@@ -429,12 +800,11 @@ impl Ime {
 	pub fn filter_core_key(
 		&self,
 		x: &Conn,
-		shared: &Shared,
 		e: &xproto::KeyPressEvent,
 		down: bool,
 		repeat: bool,
 	) -> bool {
-		self.forward_key(x, shared, e.event, down, repeat, || *e)
+		self.forward_key(x, e.event, down, repeat, || *e)
 	}
 
 	/// Sends a key to the focused input context. If it was not forwarded,
@@ -442,82 +812,61 @@ impl Ime {
 	fn forward_key(
 		&self,
 		x: &Conn,
-		shared: &Shared,
 		window: Window,
 		down: bool,
 		repeat: bool,
 		event: impl FnOnce() -> xproto::KeyPressEvent,
 	) -> bool {
-		if self.server.is_none() {
+		if self.server().is_none() {
 			return false;
 		}
-		let mut stalled = Vec::new();
-		let filtered = {
-			let mut state = self.state.borrow_mut();
-			let Some(session) = state.session.as_mut().filter(|s| s.stage == Stage::Ready) else {
-				return false;
-			};
-			let bit = if down { KEY_PRESS } else { KEY_RELEASE };
-			let Some((id, sync)) = session
-				.contexts
-				.iter()
-				.find(|c| c.window == window && c.focused && c.forward & bit != 0)
-				.and_then(|c| Some((c.id?, c.sync & bit != 0)))
-			else {
-				return false;
-			};
-			if down
-				&& session.presses >= UNANSWERED
-				&& session
-					.silent
-					.is_some_and(|since| since.elapsed() >= SILENCE)
-			{
-				tracing::warn!(
-					server = self.server.as_deref(),
-					keys = session.unanswered,
-					"the input method stopped answering; typing without it until the window is focused \
-					 again"
-				);
-				let skip = session.sent.len() - session.unanswered;
-				stalled.extend(session.sent.iter().skip(skip).map(|&key| Action::Key(key)));
-				close(x, &mut state, true);
-				state.absent = true;
-				false
-			} else {
-				let event = event();
-				let key = Sent {
-					window,
-					keycode: event.detail,
-					down,
-					repeat,
-					time: event.time,
-					state: u16::from(event.state),
-				};
-				let wire: [u8; 32] = (&event).into();
-				let im = session.im;
-				let buf = session.link.start(FORWARD_EVENT);
-				put16(buf, im);
-				put16(buf, id);
-				put16(buf, if sync { SYNCHRONOUS } else { 0 });
-				put16(buf, 0);
-				buf.extend_from_slice(&wire);
-				session.link.send(x);
-				session.remember(key);
-				true
-			}
+		let mut state = self.state.borrow_mut();
+		let Some(session) = state.session.as_mut().filter(|s| s.stage == Stage::Ready) else {
+			return false;
 		};
-		self.run(x, shared, stalled);
-		filtered
+		let bit = if down { KEY_PRESS } else { KEY_RELEASE };
+		let Some((id, sync)) = session
+			.contexts
+			.iter()
+			.find(|c| c.window == window && c.focused && c.forward & bit != 0)
+			.and_then(|c| Some((c.id?, c.sync & bit != 0)))
+		else {
+			return false;
+		};
+		let event = event();
+		let key = Sent {
+			window,
+			keycode: event.detail,
+			down,
+			repeat,
+			time: event.time,
+			state: u16::from(event.state),
+		};
+		let wire: [u8; 32] = (&event).into();
+		let im = session.im;
+		let buf = session.link.start(FORWARD_EVENT);
+		put16(buf, im);
+		put16(buf, id);
+		put16(buf, if sync { SYNCHRONOUS } else { 0 });
+		put16(buf, 0);
+		buf.extend_from_slice(&wire);
+		session.link.send(x);
+		session.remember(key);
+		true
 	}
 
 	/// `window` is being destroyed: its input context goes too.
 	pub fn forget(&self, x: &Conn, window: Window) {
-		if self.server.is_none() {
+		if self.server().is_none() {
 			return;
 		}
 		let mut state = self.state.borrow_mut();
 		if state.target.is_some_and(|(target, _)| target == window) {
-			state.target = None;
+			state.set_target(None, 0);
+		}
+		if state.focused == Some(window) {
+			state.focused = None;
+			state.observer = None;
 		}
 		let Some(session) = state.session.as_mut() else {
 			return;
@@ -544,7 +893,7 @@ impl Ime {
 	fn reconcile(&self, x: &Conn, state: &mut State) {
 		let target = state.target;
 		if state.session.is_none() {
-			if target.is_some() && !state.absent {
+			if target.is_some() && state.retry.is_none() {
 				self.connect(x, state);
 			}
 			return;
@@ -629,7 +978,6 @@ impl Ime {
 		contexts.push(Context {
 			window,
 			id: None,
-			failed: false,
 			focused: false,
 			spot: Some(spot),
 			forward: KEY_PRESS | KEY_RELEASE,
@@ -638,43 +986,32 @@ impl Ime {
 			caret: 0,
 			caret_shown: true,
 		});
+		state.pending.get_or_insert_with(|| now() + NEGOTIATION);
 	}
 
-	/// Finds the server in `XIM_SERVERS` and asks it for a connection
-	/// (`_XIM_XCONNECT`); notes it absent when there is none.
-	fn connect(&self, x: &Conn, state: &mut State) {
-		let Some(name) = self.server.as_deref() else {
-			return;
-		};
-		let servers = x.atom("XIM_SERVERS");
+	/// The selection owner is authoritative; XIM_SERVERS can lag it during a
+	/// restart.
+	fn owner(x: &Conn, name: &str) -> Window {
 		let selection = x.atom(&format!("@server={name}"));
-		let listed = x
-			.xcb
-			.get_property(false, x.root, servers, AtomEnum::ATOM, 0, 1024)
+		x.xcb
+			.get_selection_owner(selection)
 			.ok()
 			.and_then(|cookie| cookie.reply().ok())
-			.and_then(|reply| {
-				reply
-					.value32()
-					.map(|mut atoms| atoms.any(|atom| atom == selection))
-			})
-			.unwrap_or(false);
-		let owner = if listed {
-			x.xcb
-				.get_selection_owner(selection)
-				.ok()
-				.and_then(|cookie| cookie.reply().ok())
-				.map_or(x11rb::NONE, |reply| reply.owner)
-		} else {
-			x11rb::NONE
+			.map_or(x11rb::NONE, |reply| reply.owner)
+	}
+
+	fn connect(&self, x: &Conn, state: &mut State) {
+		let Some(name) = self.server() else {
+			return;
 		};
+		state.attempts += 1;
+		let owner = Self::owner(x, name);
 		if owner == x11rb::NONE {
-			tracing::debug!(server = name, "no XIM server");
-			state.absent = true;
+			state.failed(Failure::Missing, now());
 			return;
 		}
 		let Ok(client) = x.xcb.generate_id() else {
-			state.absent = true;
+			state.failed(Failure::Transport, now());
 			return;
 		};
 		let _ = x.xcb.create_window(
@@ -728,29 +1065,40 @@ impl Ime {
 			unanswered: 0,
 			presses: 0,
 			silent: None,
+			probe: None,
 		});
+		state.pending = Some(now() + NEGOTIATION);
 	}
 
-	/// An input method (re)registered or left: look for it again.
-	fn servers_changed(&self, x: &Conn) {
+	/// A replacement may take over before the old owner destroys its windows.
+	fn servers_changed(&self, x: &Conn, actions: &mut Vec<Action>) {
 		let mut state = self.state.borrow_mut();
-		state.absent = false;
-		if state
-			.session
-			.as_ref()
-			.is_some_and(|s| s.stage != Stage::Ready)
-		{
-			close(x, &mut state, false);
+		if let Some(session) = &state.session {
+			if self
+				.server()
+				.is_some_and(|name| session.owner == Self::owner(x, name))
+			{
+				return;
+			}
+			state.failed(Failure::OwnerChanged, now());
+			close(x, &mut state, true, actions);
 		}
-		if state.session.is_none() {
-			self.reconcile(x, &mut state);
-		}
+		state.retry = None;
+		self.reconcile(x, &mut state);
 	}
 
 	/// A client message to our window: the server's connection reply or a
 	/// message. Whether it was ours.
 	fn client_message(&self, x: &Conn, e: &ClientMessageEvent, actions: &mut Vec<Action>) -> bool {
 		let mut state = self.state.borrow_mut();
+		if let Some(old) = &mut state.closing
+			&& old.link.client == e.window
+		{
+			if old.received(x, e) {
+				state.finish_close(x);
+			}
+			return true;
+		}
 		let Some(session) = state.session.as_mut().filter(|s| s.link.client == e.window) else {
 			return false;
 		};
@@ -781,6 +1129,10 @@ impl Ime {
 			put16(buf, 0);
 			link.send(x);
 			session.stage = Stage::Connect;
+			state.pending = Some(now() + NEGOTIATION);
+			if let Some(old) = state.retiring.take() {
+				old.disconnect(x, &mut state);
+			}
 		} else if e.type_ == link.moredata && e.format == 8 {
 			link.partial.extend_from_slice(&e.data.as_data8());
 		} else if e.type_ == link.protocol {
@@ -812,23 +1164,15 @@ impl Ime {
 	/// One of the server's windows was destroyed: the input method is gone.
 	fn destroyed(&self, x: &Conn, window: Window, actions: &mut Vec<Action>) -> bool {
 		let mut state = self.state.borrow_mut();
-		let Some(session) = state
+		if !state
 			.session
 			.as_ref()
-			.filter(|s| s.owner == window || (s.link.comm == window && window != x11rb::NONE))
-		else {
+			.is_some_and(|s| s.owner == window || (s.link.comm == window && window != x11rb::NONE))
+		{
 			return false;
-		};
-		tracing::info!(server = self.server.as_deref(), "the input method went away");
-		actions.extend(
-			session
-				.contexts
-				.iter()
-				.filter(|c| c.focused && !c.preedit.is_empty())
-				.map(|c| Action::Text { window: c.window, preedit: None, commit: None }),
-		);
-		close(x, &mut state, false);
-		state.absent = true;
+		}
+		state.failed(Failure::Disconnected, now());
+		close(x, &mut state, false, actions);
 		true
 	}
 
@@ -837,9 +1181,7 @@ impl Ime {
 		let Some(session) = state.session.as_mut() else {
 			return;
 		};
-		session.unanswered = 0;
-		session.presses = 0;
-		session.silent = None;
+		session.answered();
 		let mut r = Reader { data: packet, at: 4 };
 		let mut reconcile = false;
 		match packet[0] {
@@ -851,6 +1193,7 @@ impl Ime {
 				buf.extend_from_slice(locale);
 				session.link.send(x);
 				session.stage = Stage::Open;
+				state.pending = Some(now() + NEGOTIATION);
 			},
 			OPEN_REPLY if session.stage == Stage::Open => {
 				let Some((im, attrs)) = parse_open(&mut r) else {
@@ -858,6 +1201,12 @@ impl Ime {
 					return;
 				};
 				session.im = im;
+				session.stage = Stage::Styles;
+				if attrs.input_style.is_none() || attrs.client_window.is_none() {
+					state.failed(Failure::Rejected, now());
+					close(x, state, true, actions);
+					return;
+				}
 				session.attrs = attrs;
 				// Compound text is what servers send; asking keeps Xlib's order.
 				let buf = session.link.start(ENCODING_NEGOTIATION);
@@ -875,15 +1224,15 @@ impl Ime {
 					put16(buf, 2);
 					put16(buf, query);
 					session.link.send(x);
-					session.stage = Stage::Styles;
+					state.pending = Some(now() + NEGOTIATION);
 				} else {
-					session.ready(self.server.as_deref(), STYLES[0]);
+					session.ready(self.server(), STYLES[0]);
 					reconcile = true;
 				}
 			},
 			GET_IM_VALUES_REPLY if session.stage == Stage::Styles => {
 				let offered = parse_styles(&mut r).unwrap_or_default();
-				session.ready(self.server.as_deref(), choose_style(&offered));
+				session.ready(self.server(), choose_style(&offered));
 				reconcile = true;
 			},
 			ENCODING_NEGOTIATION_REPLY => {
@@ -895,11 +1244,7 @@ impl Ime {
 				let Some(id) = r.u16() else {
 					return;
 				};
-				let Some(index) = session
-					.contexts
-					.iter()
-					.position(|c| c.id.is_none() && !c.failed)
-				else {
+				let Some(index) = session.contexts.iter().position(|c| c.id.is_none()) else {
 					return;
 				};
 				if session.contexts[index].window == x11rb::NONE {
@@ -916,8 +1261,9 @@ impl Ime {
 						"input context made"
 					);
 					session.contexts[index].id = Some(id);
-					reconcile = true;
+					state.failures = 0;
 				}
+				reconcile = true;
 			},
 			SET_EVENT_MASK => {
 				r.skip(2);
@@ -1085,31 +1431,25 @@ impl Ime {
 				r.skip(2);
 				let (ic, flag, code) = (r.u16(), r.u16(), r.u16());
 				tracing::warn!(stage = ?session.stage, ?ic, ?code, "XIM error");
-				match session.stage {
-					Stage::XConnect | Stage::Connect | Stage::Open => {
-						close(x, state, true);
-						state.absent = true;
-						return;
-					},
-					Stage::Styles => {
-						session.ready(self.server.as_deref(), STYLES[0]);
-						reconcile = true;
-					},
-					Stage::Ready => {
-						if flag.is_some_and(|flag| flag & IC_VALID == 0)
-							&& let Some(context) = session
-								.contexts
-								.iter_mut()
-								.find(|c| c.id.is_none() && !c.failed)
-						{
-							context.failed = true;
-						}
-					},
+				state.last_error = code;
+				if session.stage == Stage::Styles {
+					session.ready(self.server(), STYLES[0]);
+					reconcile = true;
+				} else if session.stage != Stage::Ready
+					|| flag.is_some_and(|flag| flag & IC_VALID == 0)
+						&& session.contexts.iter().any(|c| c.id.is_none())
+				{
+					state.failed(Failure::Rejected, now());
+					close(x, state, true, actions);
+					return;
 				}
 			},
 			_ => {},
 		}
 		if reconcile {
+			if session.contexts.iter().all(|c| c.id.is_some()) {
+				state.pending = None;
+			}
 			self.reconcile(x, state);
 		}
 	}
@@ -1127,7 +1467,6 @@ impl Ime {
 						commit = commit.as_ref().map(|text| text.chars().count()),
 						"input method text (characters)"
 					);
-					tracing::trace!(?preedit, ?commit, "input method text");
 					if let Some(win) = Conn::window_of(shared, window) {
 						win.ime_done(preedit, commit);
 					}
@@ -1190,6 +1529,17 @@ impl Session {
 		self.contexts.iter_mut().find(|c| c.id == Some(ic))
 	}
 
+	fn answered(&mut self) {
+		self.unanswered = 0;
+		self.presses = 0;
+		self.silent = None;
+		self.probe = None;
+	}
+
+	fn key_deadline(&self) -> Option<f64> {
+		self.probe.or_else(|| self.silent.map(|t| t + SILENCE))
+	}
+
 	/// Remembers a key sent.
 	fn remember(&mut self, key: Sent) {
 		if self.sent.len() == SENT {
@@ -1199,7 +1549,9 @@ impl Session {
 		self.unanswered = (self.unanswered + 1).min(self.sent.len());
 		if key.down {
 			self.presses += 1;
-			self.silent.get_or_insert_with(Instant::now);
+			if self.presses == UNANSWERED {
+				self.silent = Some(now());
+			}
 		}
 	}
 
@@ -1306,6 +1658,21 @@ impl Link {
 			.send_event(false, self.comm, EventMask::NO_EVENT, event);
 	}
 
+	fn disconnect(mut self, x: &Conn, state: &mut State) {
+		if self.comm != x11rb::NONE {
+			self.start(DISCONNECT);
+			self.send(x);
+		}
+		self.drain(x, state, None);
+	}
+
+	fn drain(self, x: &Conn, state: &mut State, context: Option<(u16, u16)>) {
+		// Only one draining window. A hung server cannot accumulate windows
+		// or keep the event loop waiting for a DISCONNECT_REPLY forever.
+		state.finish_close(x);
+		state.closing = Some(Closing { link: self, deadline: now() + NEGOTIATION, context });
+	}
+
 	/// The property the next large message goes in.
 	fn property(&mut self, x: &Conn) -> u32 {
 		let index = self.next % PROPERTIES;
@@ -1321,15 +1688,70 @@ impl Link {
 
 /// Drops the connection (telling the server when it is still there) and
 /// its window.
-fn close(x: &Conn, state: &mut State, disconnect: bool) {
+fn close(x: &Conn, state: &mut State, disconnect: bool, actions: &mut Vec<Action>) {
+	state.pending = None;
+	state.observer = None;
 	let Some(mut session) = state.session.take() else {
 		return;
 	};
-	if disconnect && session.link.comm != x11rb::NONE {
-		session.link.start(DISCONNECT);
-		session.link.send(x);
+	actions.extend(
+		session
+			.contexts
+			.iter()
+			.filter(|c| c.focused && !c.preedit.is_empty())
+			.map(|c| Action::Text { window: c.window, preedit: None, commit: None }),
+	);
+	if !disconnect {
+		let _ = x.xcb.destroy_window(session.link.client);
+		return;
 	}
-	let _ = x.xcb.destroy_window(session.link.client);
+	match session.stage {
+		Stage::Styles | Stage::Ready => {
+			// DISCONNECT only drops the transport in some IMdkit servers.
+			// Without CLOSE, the next OPEN can reuse an id still in IBus's
+			// connection table and be rejected indefinitely.
+			let mut pending = None;
+			for context in session.contexts.iter().filter(|c| !c.focused) {
+				if let Some(id) = context.id {
+					let buf = session.link.start(DESTROY_IC);
+					put16(buf, session.im);
+					put16(buf, id);
+					session.link.send(x);
+					pending = Some((session.im, id));
+				}
+			}
+			// Reset the active context last. Its reply is the boundary after
+			// which the server no longer needs it for pending preedit callbacks.
+			if let Some(id) = session
+				.contexts
+				.iter()
+				.find(|c| c.focused)
+				.and_then(|c| c.id)
+			{
+				for op in [UNSET_IC_FOCUS, RESET_IC] {
+					let buf = session.link.start(op);
+					put16(buf, session.im);
+					put16(buf, id);
+					session.link.send(x);
+				}
+				pending = Some((session.im, id));
+			}
+			if pending.is_none() {
+				put16(session.link.start(CLOSE), session.im);
+				session.link.send(x);
+			}
+			session.link.drain(x, state, pending);
+			return;
+		},
+		Stage::Open => {
+			if let Some(old) = state.retiring.replace(session.link) {
+				old.disconnect(x, state);
+			}
+			return;
+		},
+		Stage::XConnect | Stage::Connect => {},
+	}
+	session.link.disconnect(x, state);
 }
 
 /// The first `length` bytes of `property` on `window`, deleted; data
@@ -1832,6 +2254,164 @@ mod tests {
 		assert_eq!(core_split(state), (0x11, 1));
 		// XI2 reports modifiers above the core eight; the core state drops them.
 		assert_eq!(core_state(0x1_0004, 4), 0x04);
+	}
+
+	/// Real wire-level regression: delay replies across client generations,
+	/// then compose through the recovered context without a new FocusIn.
+	/// Requires a private X display, a US keyboard and IBus Intelligent Pinyin.
+	#[test]
+	#[ignore = "requires a private X server with @im=ibus and libpinyin active"]
+	fn pinyin_survives_delayed_replies_and_reconnect() {
+		use std::{rc::Rc, time::Duration};
+
+		use crate::linux::{shared::Server, x11::connection};
+
+		let (xcb, screen) = connection().unwrap();
+		let x = Rc::new(Conn::new(xcb, screen).unwrap());
+		let shared = Shared::new(Server::X11(Rc::clone(&x))).unwrap();
+		let window = xcb.generate_id().unwrap();
+		xcb.create_window(
+			0,
+			window,
+			x.root,
+			0,
+			0,
+			100,
+			100,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			0,
+			&CreateWindowAux::new(),
+		)
+		.unwrap()
+		.check()
+		.unwrap();
+		let ime = &x.ime;
+		let mut actions = Vec::new();
+		let end = now() + 12.0;
+		let receive = |actions: &mut Vec<Action>| {
+			assert!(now() < end, "XIM timed out in {:?}", ime.state.borrow().phase());
+			if let Some(Event::ClientMessage(event)) =
+				x.wait_for(Duration::from_millis(100), |e| matches!(e, Event::ClientMessage(_)))
+			{
+				ime.client_message(&x, &event, actions);
+			} else {
+				ime.service(&x, &shared);
+			}
+		};
+		let ready = |actions: &mut Vec<Action>| {
+			while ime.state.borrow().phase() != XimState::Connected {
+				receive(actions);
+			}
+		};
+		let key = |detail: u8, time: u32| {
+			for down in [true, false] {
+				let event = xproto::KeyPressEvent {
+					response_type: if down {
+						xproto::KEY_PRESS_EVENT
+					} else {
+						xproto::KEY_RELEASE_EVENT
+					},
+					detail,
+					time,
+					root: x.root,
+					event: window,
+					same_screen: true,
+					..Default::default()
+				};
+				let filtered = ime.filter_core_key(&x, &event, down, false);
+				assert!(!down || filtered, "press bypassed XIM");
+			}
+		};
+		let mut state = ime.state.borrow_mut();
+		state.focused = Some(window);
+		state.set_target(Some((window, [4, 12])), 1);
+		ime.reconcile(&x, &mut state);
+		let old = state.session.as_ref().expect("no XIM server").link.client;
+		state.pending = Some(now());
+		drop(state);
+		assert!(ime.service(&x, &shared));
+		assert_eq!(ime.state.borrow().phase(), XimState::TimedOut);
+		ime.state.borrow_mut().retry = Some(now());
+		assert!(ime.service(&x, &shared));
+		ready(&mut actions);
+		assert_ne!(ime.state.borrow().session.as_ref().unwrap().link.client, old);
+
+		// Delay the server's responses through the watchdog's probe, including
+		// any composition the old context sent. They cannot reach the new one.
+		for i in 0..UNANSWERED {
+			key(38, 10 + i as u32);
+		}
+		ime.state.borrow_mut().session.as_mut().unwrap().silent = Some(now() - SILENCE);
+		assert!(ime.service(&x, &shared));
+		ime.state.borrow_mut().session.as_mut().unwrap().probe = Some(now());
+		assert!(ime.service(&x, &shared));
+		assert_eq!(ime.state.borrow().phase(), XimState::TimedOut);
+		ime.state.borrow_mut().retry = Some(now());
+		assert!(ime.service(&x, &shared));
+		ready(&mut actions);
+		assert!(actions.is_empty(), "a late response reached the replacement context");
+
+		for i in 0..UNANSWERED {
+			key(38, 20 + i as u32);
+		}
+		ime.state
+			.borrow_mut()
+			.set_target(Some((window, [8, 12])), 2);
+		assert_eq!(ime.state.borrow().due(), None, "cannot replay into the next field");
+		ime.reconnect(&x, &shared);
+		ready(&mut actions);
+		// Type nihao. Wait for visible composition before selecting the
+		// candidate.
+		for (i, code) in [57, 31, 43, 38, 32].into_iter().enumerate() {
+			key(code, 100 + i as u32);
+		}
+		while !actions
+			.iter()
+			.any(|a| matches!(a, Action::Text { preedit: Some(_), .. }))
+		{
+			receive(&mut actions);
+		}
+		key(65, 105); // Space
+		loop {
+			receive(&mut actions);
+			if let Some(text) = actions.iter().find_map(|action| match action {
+				Action::Text { commit: Some(text), .. } => Some(text),
+				_ => None,
+			}) {
+				assert_eq!(text, "你好");
+				break;
+			}
+		}
+		ime.shutdown(&x);
+		while ime.state.borrow().closing.is_some() {
+			receive(&mut actions);
+		}
+		x.flush();
+	}
+
+	#[test]
+	fn missing_server_retries_in_place_but_not_while_blurred() {
+		let mut state = State::default();
+		state.set_target(Some((1, [8, 12])), 9);
+		state.failed(Failure::Missing, 10.0);
+		let first = state.due().unwrap();
+		assert!(first > 10.0);
+		assert_eq!(state.phase(), XimState::Unavailable);
+		state.set_target(Some((1, [10, 12])), 9);
+		assert_eq!(state.due(), Some(first), "caret motion must not postpone retry");
+		state.failed(Failure::Timeout, first);
+		assert!(state.due().unwrap() - first > first - 10.0);
+		assert_eq!(state.phase(), XimState::TimedOut);
+		state.set_target(None, 0);
+		assert_eq!(state.due(), None);
+		state.set_target(Some((1, [10, 12])), 9);
+		for _ in 0..100 {
+			let at = state.due().unwrap();
+			state.failed(Failure::Rejected, at);
+			assert!((at..=at + 16.0).contains(&state.due().unwrap()));
+		}
+		assert_eq!(state.phase(), XimState::Retrying);
 	}
 
 	#[test]

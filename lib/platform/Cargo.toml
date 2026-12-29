@@ -195,6 +195,7 @@ libc.workspace = true
 pollster.workspace = true
 serde_json = { workspace = true, optional = true }
 stencil-image.workspace = true
+tokio.workspace = true
 wayland-backend.workspace = true
 wayland-client.workspace = true
 wayland-cursor.workspace = true

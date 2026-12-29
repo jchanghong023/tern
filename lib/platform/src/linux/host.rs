@@ -360,6 +360,27 @@ impl Host {
 		self.win.set_ime(on);
 	}
 
+	/// IBus status on X11. Observe its selected engine while visible;
+	/// changes wake the window. No status on other input method frameworks.
+	pub fn xim_status(&self, observe: bool) -> Option<super::XimStatus> {
+		let top = self.win.x11()?;
+		top.x.ime.status(&self.win, top.window, observe)
+	}
+
+	/// Reconnect this application to IBus, including when the launcher
+	/// omitted XMODIFIERS. Other clients and the desktop keep running.
+	pub fn reconnect_xim(&mut self) {
+		if let Some(top) = self.win.x11() {
+			top.x.ime.reconnect(&top.x, &self.win.shared);
+		}
+	}
+
+	/// XIM connection metadata for a diagnostic report, without input text.
+	pub fn xim_diagnostics(&self) -> Option<String> {
+		let top = self.win.x11()?;
+		Some(top.x.ime.diagnostics(&top.x, &self.win, top.window))
+	}
+
 	/// Drops the composition the input method holds, committing nothing:
 	/// the app committed it itself.
 	pub fn end_composition(&mut self) {

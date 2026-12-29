@@ -643,6 +643,11 @@ impl Shared {
 	pub fn timeout(&self) -> i32 {
 		let now = now();
 		let mut due = self.seat.repeat.get().map(|r| r.due);
+		if let Server::X11(x) = &self.server
+			&& let Some(at) = x.ime.due()
+		{
+			due = Some(due.map_or(at, |d| d.min(at)));
+		}
 		for win in self.windows.borrow().iter() {
 			if let Some(at) = win.due(now) {
 				due = Some(due.map_or(at, |d: f64| d.min(at)));

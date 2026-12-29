@@ -845,6 +845,12 @@ pub enum Command {
 	/// Quit Tern.
 	#[key(label = "core.commands.quit", icon = Icon::X)]
 	Quit,
+	/// Reopen this application's connection to its X11 input method.
+	#[key(label = "core.commands.restart_input_method", icon = Icon::Refresh, keywords = "core.ime.restart_keywords")]
+	RestartInputMethod,
+	/// Copy input method connection metadata without any typed text.
+	#[key(label = "core.commands.copy_input_method_diagnostics", icon = Icon::Copy, keywords = "core.ime.diagnostics_keywords")]
+	CopyInputMethodDiagnostics,
 	/// Quit and start Tern again; panes keep running in the session daemon.
 	#[key(label = "core.commands.restart_tern", icon = Icon::Repeat)]
 	RestartTern,
@@ -1660,6 +1666,17 @@ impl Command {
 			}
 		}
 		match self {
+			#[cfg(target_os = "linux")]
+			Self::RestartInputMethod => app
+				.sidebar
+				.ime
+				.status
+				.as_ref()
+				.is_some_and(super::ime::restartable),
+			#[cfg(target_os = "linux")]
+			Self::CopyInputMethodDiagnostics => app.sidebar.ime.status.is_some(),
+			#[cfg(not(target_os = "linux"))]
+			Self::RestartInputMethod | Self::CopyInputMethodDiagnostics => false,
 			Self::BroadcastInput => super::broadcast::available(app),
 			Self::Carly | Self::CarlyNewConversation | Self::CarlyTasks | Self::NewCarlyBlock => {
 				super::carly::offered(app)
@@ -2527,6 +2544,13 @@ impl Command {
 			Self::ReloadPlugins => {
 				s.reload_plugins();
 				crate::plugins::reload(app);
+			},
+			Self::RestartInputMethod | Self::CopyInputMethodDiagnostics => {
+				palette::close(app);
+				#[cfg(target_os = "linux")]
+				if self.available(app) {
+					app.sidebar.ime.request = Some(self);
+				}
 			},
 			Self::OpenLogs => {
 				palette::close(app);

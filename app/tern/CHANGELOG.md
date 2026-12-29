@@ -17,6 +17,7 @@ versions (`src/changelog.rs`).
 
 #### Linux
 
+- The X11 sidebar shows the current IBus input method, with a reconnect button and a menu to copy diagnostics or restart Tern
 - The CentOS offline bundle includes precompiled ABKit 0.2.11 for browser blocks and splits; websites still need network access. The browser runs with ordinary user permissions, without a process sandbox; visit only trusted content. ABHost failures do not fall back, and per-page custom proxies are unsupported
 - The CentOS offline bundle offers adaptive, fast and safe launch modes for older X11 servers; quit Tern fully before switching modes
 - The CentOS offline bundle can report CPU, memory and X11 details without starting Tern
@@ -28,6 +29,7 @@ versions (`src/changelog.rs`).
 
 #### Linux
 
+- Chinese input with IBus on X11 recovers after a stalled connection or service restart without switching windows or restarting Tern
 - The CentOS offline bundle no longer prints dead_hamza keysym errors at startup
 
 ### Removed

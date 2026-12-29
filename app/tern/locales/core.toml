@@ -7614,6 +7614,86 @@ vi = "Thoát Tern"
 zh-Hans = "退出 Tern"
 zh-Hant = "結束 Tern"
 
+[core.commands.restart_input_method]
+en = "Reconnect input method"
+zh-Hans = "重启输入法连接"
+zh-Hant = "重新連接輸入法"
+
+[core.commands.copy_input_method_diagnostics]
+en = "Copy input method diagnostics"
+zh-Hans = "复制输入法诊断信息"
+zh-Hant = "複製輸入法診斷資訊"
+
+[core.ime.restart_keywords]
+en = "ime|restart ime|reconnect xim|ibus|shurufa"
+zh-Hans = "重连输入法|中文输入"
+zh-Hant = "重啟輸入法|中文輸入"
+
+[core.ime.diagnostics_keywords]
+en = "ime|ime diagnostics|xim status|ibus|shurufa"
+zh-Hans = "输入法状态|输入法调试"
+zh-Hant = "輸入法狀態|輸入法偵錯"
+
+[core.ime.label]
+en = "IME"
+zh-Hans = "输入法"
+zh-Hant = "輸入法"
+
+[core.ime.not_configured]
+en = "Not set"
+zh-Hans = "未配置"
+zh-Hant = "未設定"
+
+[core.ime.disabled]
+en = "Off"
+zh-Hans = "已关闭"
+zh-Hant = "已關閉"
+
+[core.ime.idle]
+en = "Idle"
+zh-Hans = "待输入"
+zh-Hant = "待輸入"
+
+[core.ime.unavailable]
+en = "No service"
+zh-Hans = "无服务"
+zh-Hant = "無服務"
+
+[core.ime.timed_out]
+en = "Timed out"
+zh-Hans = "连接超时"
+zh-Hant = "連線逾時"
+
+[core.ime.retrying]
+en = "Retrying"
+zh-Hans = "重连中"
+zh-Hant = "重連中"
+
+[core.ime.pinyin]
+en = "Pinyin"
+zh-Hans = "拼音"
+zh-Hant = "拼音"
+
+[core.ime.intelligent_pinyin]
+en = "Pinyin"
+zh-Hans = "智能拼音"
+zh-Hant = "智慧拼音"
+
+[core.ime.english_us]
+en = "US English"
+zh-Hans = "美式英文"
+zh-Hant = "美式英文"
+
+[core.ime.restarting]
+en = "Reconnecting input method…"
+zh-Hans = "正在重启输入法连接…"
+zh-Hant = "正在重新連接輸入法…"
+
+[core.ime.copied]
+en = "Input method diagnostics copied"
+zh-Hans = "已复制输入法诊断信息"
+zh-Hant = "已複製輸入法診斷資訊"
+
 [core.commands.restart_tern]
 en = "Restart Tern"
 ar = "أعد تشغيل Tern"

@@ -570,7 +570,10 @@ pub fn handle(x: &Conn, shared: &Rc<Shared>, event: Event, core_repeat: bool) {
 			};
 			let down = e.event_type == xinput::KEY_PRESS_EVENT;
 			let repeat = down && e.flags.contains(KeyEventFlags::KEY_REPEAT);
-			if x.ime.filter_key(x, shared, &e, down, repeat) {
+			if down {
+				restore_focus(shared, &win, e.event);
+			}
+			if x.ime.filter_key(x, &e, down, repeat) {
 				return;
 			}
 			win.key(e.detail.saturating_sub(8), down, repeat);
@@ -862,7 +865,10 @@ fn core_key(x: &Conn, shared: &Shared, e: &xproto::KeyPressEvent, repeat: bool) 
 	let Some(win) = Conn::window_of(shared, e.event) else {
 		return;
 	};
-	if !x.ime.filter_core_key(x, shared, e, down, repeat) {
+	if down {
+		restore_focus(shared, &win, e.event);
+	}
+	if !x.ime.filter_core_key(x, e, down, repeat) {
 		dispatch_core_key(x, shared, &win, e.detail, e.state.into(), down, repeat);
 	}
 }
@@ -927,6 +933,15 @@ pub(super) fn with_core_state(shared: &Shared, state: u16, dispatch: impl FnOnce
 		set(latest_mods, latest_groups);
 	} else {
 		dispatch();
+	}
+}
+
+/// A real key from the X server can arrive without the matching FocusIn
+/// (pointer-root focus, or a keyboard grab ending). Repair the seat before
+/// filtering it. Never infer focus from another client's XSendEvent.
+fn restore_focus(shared: &Shared, win: &Win, window: Window) {
+	if shared.seat.keyboard_focus.get() != Some(win.id) {
+		focus(shared, window, NotifyDetail::NONLINEAR, true);
 	}
 }
 

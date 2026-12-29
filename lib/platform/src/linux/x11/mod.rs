@@ -35,6 +35,7 @@
 
 mod cursor;
 pub mod data;
+mod engine;
 mod ime;
 mod input;
 mod pacing;
@@ -51,6 +52,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
+pub use ime::{XimState, XimStatus};
 pub use pacing::Centos7Mode;
 pub use toplevel::Toplevel;
 use x11rb::{
@@ -219,7 +221,8 @@ pub struct Conn {
 	pub screensaver: bool,
 	/// The SHAPE extension sets input shapes (click-through windows).
 	pub shape:       bool,
-	/// The compatibility package paces software uploads on servers without Present.
+	/// The compatibility package paces software uploads on servers without
+	/// Present.
 	wire_paced:      bool,
 	/// Events read while waiting for another one ([`Conn::wait_for`]).
 	backlog:         RefCell<VecDeque<Event>>,
@@ -848,10 +851,15 @@ pub fn run(options: &WindowOptions, app: Box<dyn App>) -> ! {
 			Ok(None) => {},
 			Err(err) => fail(&format!("the X connection broke: {err}")),
 		}
+		if x.ime.service(&x, &shared) {
+			// Looking up a selection owner can have queued X events in libxcb.
+			continue;
+		}
 		let polled = shared.poll(x.xcb.as_fd());
 		shared.after_poll(polled);
 	}
 	shared.close_all();
+	x.ime.shutdown(&x);
 	let _ = x.xcb.flush();
 	crate::finish_exit_work();
 	std::process::exit(0)

@@ -112,6 +112,8 @@ pub mod guard;
 pub mod hangs;
 pub mod hosts;
 pub mod hud;
+#[cfg(target_os = "linux")]
+mod ime;
 pub mod inbox;
 mod inspector;
 pub mod inspector_dock;

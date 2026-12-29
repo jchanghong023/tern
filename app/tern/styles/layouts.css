@@ -984,6 +984,77 @@
 			left: calc(var(--rail-w) * var(--tn-zoom, 1));
 		}
 	}
+	/* The input method has two independent targets: status and reconnect. */
+	.tn-ime {
+		container-type: inline-size;
+		container-name: ime;
+		display: flex;
+		align-items: center;
+		flex: none;
+		min-width: 0;
+		gap: 4px;
+		margin: 0 10px 0 0;
+		-webkit-app-region: no-drag;
+		.ico {
+			width: 14px;
+			height: 14px;
+			flex: none;
+		}
+	}
+	#sidebar .tn-ime {
+		margin: 0 10px 6px;
+	}
+	.tn-ime-status {
+		display: flex;
+		align-items: center;
+		flex: 1;
+		min-width: 0;
+		height: 30px;
+		padding: 0 6px 0 12px;
+		gap: 9px;
+		border-radius: 8px;
+		font: 13px var(--sans);
+		white-space: nowrap;
+		color: var(--t3);
+		&:hover {
+			background: var(--fill-2);
+			color: var(--t1);
+		}
+		&:active {
+			background: var(--fill-3);
+		}
+	}
+	.tn-ime-label {
+		flex: none;
+	}
+	@container ime (width < 182px) {
+		.tn-ime-label {
+			display: none;
+		}
+		.tn-ime-value {
+			text-align: left;
+		}
+	}
+	.tn-ime-value {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		text-align: right;
+		font-weight: 500;
+		color: var(--t1);
+	}
+	:is(#tabbar, #sidebar) .tn-ime-restart {
+		width: 30px;
+		height: 30px;
+		flex: none;
+		border-radius: 8px;
+		color: var(--t3);
+		&:hover {
+			color: var(--t1);
+		}
+	}
+
 	.tn-rail-grip {
 		display: none;
 		position: absolute;

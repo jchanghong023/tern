@@ -68,7 +68,7 @@ pub(crate) use host::QueuedCommand;
 pub use host::{Host, Proxy, Window};
 pub use wayland::on_presentation_error;
 pub(crate) use window::MULTI_CLICK;
-pub use x11::Centos7Mode;
+pub use x11::{Centos7Mode, XimState, XimStatus};
 
 use crate::{App, HostError, WindowOptions};
 

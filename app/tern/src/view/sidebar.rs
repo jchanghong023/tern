@@ -70,12 +70,15 @@ struct Grip {
 /// The column's auto-hide and resize state.
 #[derive(Debug, Default)]
 pub struct Sidebar {
+	/// The X11 input method indicator, shared by both column layouts.
+	#[cfg(target_os = "linux")]
+	pub(super) ime: super::ime::Indicator,
 	/// The pointer's edge-reveal state.
-	reveal: Hover,
+	reveal:         Hover,
 	/// The pending change of the reveal state and the value it sets.
-	timer:  Option<(TimerId, bool)>,
+	timer:          Option<(TimerId, bool)>,
 	/// Active drag of the side tab column's resize grip.
-	grip:   Option<Grip>,
+	grip:           Option<Grip>,
 }
 
 /// Mounts the tab list, the filter and studio's inbox bell into `#sidebar`,
