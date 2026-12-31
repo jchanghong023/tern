@@ -1035,7 +1035,20 @@ impl Data {
 				let pos = DVec2 { x: f64::from(e.event_x) / scale, y: f64::from(e.event_y) / scale };
 				self.release(x, shared, pos, e.time);
 			},
-			(false, Event::KeyPress(e)) if u32::from(e.detail) == ESCAPE => self.cancel(x, shared),
+			(false, Event::KeyPress(e)) => {
+				let escape = super::input::with_core_state(shared, e.state.into(), || {
+					shared
+						.seat
+						.xkb
+						.borrow()
+						.as_ref()
+						.is_some_and(|kb| kb.is_core_escape(e.detail))
+				});
+				if !escape {
+					return false;
+				}
+				self.cancel(x, shared);
+			},
 			(false, Event::ButtonPress(_) | Event::ButtonRelease(_)) => {},
 			_ => return false,
 		}

@@ -1046,25 +1046,38 @@ fn shift_arrows_select_at_the_shell_but_reach_raw_programs_unmodified() {
 	assert_eq!(sent.lock().as_slice(), b"\x1b[D\x1b[D");
 	sent.lock().clear();
 	let input = handle.get(&doc).unwrap().input();
-	let mut shift = |key| {
+	let shift = |doc: &mut Document, key| {
 		let mut ev = Event::new(EventKind::KeyDown, input);
 		ev.key = Some(key);
 		ev.mods.shift = true;
-		keydown(&mut doc, handle.root(), &mut ev);
+		keydown(doc, handle.root(), &mut ev);
 	};
-	shift(Key::Left);
-	shift(Key::Left);
+	let echo = |doc: &mut Document, bytes: &[u8]| {
+		term.borrow_mut().screen_mut().feed(bytes);
+		handle.with_grid(doc, |grid, doc| grid.draw(doc, &mut term.borrow_mut()));
+	};
+	let copy = |doc: &mut Document| {
+		handle.with_grid(doc, |grid, doc| assert!(grid.copy(doc, Some(&term.borrow()))));
+		doc.copied().unwrap().to_owned()
+	};
+	shift(&mut doc, Key::Left);
+	shift(&mut doc, Key::Left);
 	assert_eq!(term.borrow().screen().selection_text().as_deref(), Some("bc"));
-	shift(Key::Right);
+	shift(&mut doc, Key::Right);
 	assert_eq!(term.borrow().screen().selection_text().as_deref(), Some("c"));
 	assert_eq!(sent.lock().as_slice(), b"\x1b[D\x1b[D\x1b[C");
 	sent.lock().clear();
-	shift(Key::Home);
-	shift(Key::Home);
+	shift(&mut doc, Key::Home);
+	shift(&mut doc, Key::Home);
 	assert_eq!(term.borrow().screen().selection_text().as_deref(), Some("abc"));
-	shift(Key::End);
+	echo(&mut doc, b"\x1b[3D");
+	shift(&mut doc, Key::End);
 	assert!(!term.borrow().screen().has_selection());
-	assert_eq!(sent.lock().as_slice(), b"\x1b[H\x1b[F");
+	shift(&mut doc, Key::Left);
+	assert_eq!(copy(&mut doc), "c");
+	echo(&mut doc, b"\x1b[3C\x1b[D");
+	assert_eq!(copy(&mut doc), "c");
+	assert_eq!(sent.lock().as_slice(), b"\x1b[H\x1b[F\x1b[D");
 
 	// A new command, with the cursor between two wide glyphs. Reverse
 	// across the anchor before any cursor movement has echoed.
@@ -1073,18 +1086,43 @@ fn shift_arrows_select_at_the_shell_but_reach_raw_programs_unmodified() {
 		.screen_mut()
 		.feed("\r\n\x1b]133;A\x07$ \x1b]133;B\x07a界文b\x1b[3D".as_bytes());
 	sent.lock().clear();
-	shift(Key::End);
-	assert_eq!(term.borrow().screen().selection_text().as_deref(), Some("文b"));
-	shift(Key::Home);
+	shift(&mut doc, Key::End);
+	shift(&mut doc, Key::Home);
 	assert_eq!(term.borrow().screen().selection_text().as_deref(), Some("a界"));
 	assert_eq!(sent.lock().as_slice(), b"\x1b[F\x1b[H");
+	echo(&mut doc, b"\x1b[3C\x1b[6D");
+	shift(&mut doc, Key::End);
+	echo(&mut doc, b"\x1b[6C");
+	assert_eq!(copy(&mut doc), "文b");
+
+	// Wrap at the grid boundary and echo End on the next row.
+	let cols = term.borrow().screen().cols();
+	let wrapped = format!(
+		"\r\n\x1b]133;A\x07$ \x1b]133;B\x07{}ab界c\x1b[A\x1b[{}G",
+		"x".repeat(usize::from(cols) - 4),
+		cols - 1
+	);
+	echo(&mut doc, wrapped.as_bytes());
+	shift(&mut doc, Key::End);
+	echo(&mut doc, b"\x1b[B\x1b[4G");
+	assert_eq!(copy(&mut doc), "ab界c");
+
+	// The shell draws both a contiguous completion and a right prompt,
+	// then restores its caret after 'a'. Neither belongs on the clipboard.
+	echo(&mut doc, b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07abc\x1b[2mdef\x1b[0m\x1b[60Gclock\x1b[4G");
+	sent.lock().clear();
+	shift(&mut doc, Key::End);
+	assert!(!term.borrow().screen().has_selection());
+	assert_eq!(sent.lock().as_slice(), b"\x1b[F");
+	echo(&mut doc, b"\x1b[2C");
+	assert_eq!(copy(&mut doc), "bc");
 
 	term.borrow_mut().screen_mut().feed(b"\r\n\x1b]133;C\x07");
 	sent.lock().clear();
-	shift(Key::Left);
-	shift(Key::Right);
-	shift(Key::Home);
-	shift(Key::End);
+	shift(&mut doc, Key::Left);
+	shift(&mut doc, Key::Right);
+	shift(&mut doc, Key::Home);
+	shift(&mut doc, Key::End);
 	assert_eq!(sent.lock().as_slice(), b"\x1b[1;2D\x1b[1;2C\x1b[1;2H\x1b[1;2F");
 
 	let mut forward = |key| {

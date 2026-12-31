@@ -856,7 +856,7 @@ pub(super) fn dispatch_core_key(
 
 /// Dispatches with a core event's effective modifiers and layout without
 /// changing the last keyboard state reported by XKB.
-pub(super) fn with_core_state(shared: &Shared, state: u16, dispatch: impl FnOnce()) {
+pub(super) fn with_core_state<T>(shared: &Shared, state: u16, dispatch: impl FnOnce() -> T) -> T {
 	let seat = &shared.seat;
 	let (mods, group) = super::ime::core_split(state);
 	let set = |mods: [u32; 3], groups: [u32; 3]| {
@@ -868,10 +868,11 @@ pub(super) fn with_core_state(shared: &Shared, state: u16, dispatch: impl FnOnce
 	let latest = seat.xkb.borrow().as_ref().map(Keyboard::modifiers);
 	if let Some((latest_mods, latest_groups)) = latest {
 		set([mods, 0, 0], [group, 0, 0]);
-		dispatch();
+		let result = dispatch();
 		set(latest_mods, latest_groups);
+		result
 	} else {
-		dispatch();
+		dispatch()
 	}
 }
 

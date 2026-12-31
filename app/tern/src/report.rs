@@ -354,9 +354,7 @@ fn write(dir: &Path, draft: &Draft) -> io::Result<()> {
 		0
 	});
 	if matches!(draft.log, Log::Disk) {
-		about.log = stencil_trace::log_dir()
-			.and_then(|root| stencil_trace::crash::log_tail(&root.join("tern.log"), MAX_LOG).ok())
-			.filter(|text| !text.is_empty());
+		about.log = disk_log(stencil_trace::log_dir(), stencil_trace::crash::error_log_dir());
 	}
 	for (key, value) in &draft.facts {
 		about.system.insert((*key).to_owned(), value.clone());
@@ -396,6 +394,30 @@ fn fields(mut body: Body<'_>) -> io::Result<Vec<u8>> {
 			body.about.log = None;
 		}
 	}
+}
+
+/// Give each log half the budget, letting either use the other's spare bytes.
+fn disk_log(regular: Option<&Path>, errors: Option<&Path>) -> Option<String> {
+	let read = |root: &Path| {
+		stencil_trace::crash::log_tail(&root.join("tern.log"), MAX_LOG)
+			.ok()
+			.filter(|text| !text.is_empty())
+	};
+	let log = regular.and_then(read);
+	let Some(mut errors) = errors.and_then(read) else {
+		return log;
+	};
+	let Some(mut log) = log else {
+		return Some(errors);
+	};
+	let budget = MAX_LOG - usize::from(!log.ends_with('\n'));
+	keep_tail(&mut log, budget - errors.len().min(budget / 2));
+	keep_tail(&mut errors, budget - log.len());
+	if !log.ends_with('\n') {
+		log.push('\n');
+	}
+	log.push_str(&errors);
+	Some(log)
 }
 
 /// Cuts `log` to its newest `max` bytes as the build service cuts a log:
@@ -646,6 +668,28 @@ mod tests {
 	use flate2::read::GzDecoder;
 
 	use super::*;
+
+	#[test]
+	fn disk_log_shares_the_budget_and_survives_either_missing_file() {
+		let regular = tempfile::tempdir().unwrap();
+		let errors = tempfile::tempdir().unwrap();
+		let read = || disk_log(Some(regular.path()), Some(errors.path())).unwrap();
+		let path = regular.path().join("tern.log");
+		fs::write(&path, "ordinary").unwrap();
+		assert_eq!(read(), "ordinary");
+		let error_path = errors.path().join("tern.log");
+		fs::write(&error_path, "failure\n").unwrap();
+		assert_eq!(read(), "ordinary\nfailure\n");
+		fs::remove_file(&path).unwrap();
+		assert_eq!(read(), "failure\n");
+
+		fs::write(path, format!("{}ordinary\n", "a\n".repeat(MAX_LOG))).unwrap();
+		fs::write(error_path, format!("{}failure\n", "b\n".repeat(MAX_LOG))).unwrap();
+		let text = read();
+		assert!(text.len() <= MAX_LOG);
+		assert!(text.contains("ordinary\n"));
+		assert!(text.ends_with("failure\n"));
+	}
 
 	/// A performance report of a two-byte trace, saved in `root`.
 	fn saved(root: &Path) -> PathBuf {

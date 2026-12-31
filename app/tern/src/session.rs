@@ -214,6 +214,8 @@ pub struct Session {
 	/// settings include: those up to its own last save or the last it took
 	/// on ([`Self::follow_saved`]).
 	saves_seen:            u64,
+	/// Compare with this window's last snapshot, not another host's on disk.
+	saved_auto_acp:        Option<bool>,
 	/// The private home an ephemeral session's programs run in, removed
 	/// with the session ([`stencil_login::home`], [`home_dir`],
 	/// [`scratch_dir`]).
@@ -735,6 +737,7 @@ impl Session {
 			stage_size: stencil_math::Size::new(1.0, 1.0),
 			window_chrome: settings.window_chrome(),
 			files_landing: false,
+			saved_auto_acp: settings.agents.auto_acp,
 			settings,
 			themes,
 			out: Outbox {
@@ -4572,6 +4575,7 @@ impl Session {
 
 	/// Puts settings just read or taken on in effect.
 	fn apply_reloaded(&mut self) {
+		self.saved_auto_acp = self.settings.agents.auto_acp;
 		self.repos.configure(&self.settings.git);
 		#[cfg(desktop)]
 		self.agents.configure(&self.settings.agents);
@@ -4647,9 +4651,12 @@ impl Session {
 		if self.ephemeral {
 			return;
 		}
-		if let Err(error) = self.settings.save(self.wakes.wake.clone()) {
+		let edited = self.saved_auto_acp != self.settings.agents.auto_acp;
+		if let Err(error) = self.settings.save(self.wakes.wake.clone(), edited) {
 			tracing::error!(error = %error, "cannot save session settings");
 			self.out.toasts.push(unsaved_toast(error.to_string()));
+		} else {
+			self.saved_auto_acp = self.settings.agents.auto_acp;
 		}
 		self.saves_seen = crate::settings::publish(&self.settings);
 	}

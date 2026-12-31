@@ -19,11 +19,54 @@ use super::*;
 /// can arrive before a remote line editor echoes the first arrow.
 #[derive(Clone, Copy)]
 pub(super) struct InputSelection {
-	anchor: (u16, u16),
-	head:   (u16, u16),
+	home:         (u16, u16),
+	anchor:       (u16, u16),
+	head:         (u16, u16),
+	awaiting_end: bool,
+}
+
+impl InputSelection {
+	fn show(self, screen: &mut stencil_term::Screen) {
+		if self.head == self.anchor {
+			screen.clear_selection();
+			return;
+		}
+		let first = self.head.min(self.anchor);
+		let last = self.head.max(self.anchor);
+		// Screen selections include both endpoint cells, unlike carets.
+		let end = if last.1 == 0 {
+			(last.0 - 1, screen.cols() - 1)
+		} else {
+			(last.0, last.1 - 1)
+		};
+		screen.select(first, end);
+	}
 }
 
 impl Typing {
+	/// Only the shell knows where the command stops and a suggestion or
+	/// right prompt begins. Follow its End echo, ignoring earlier Home or
+	/// Left echoes still on their way back.
+	pub(super) fn reconcile_end(&mut self, term: &mut Terminal) {
+		let Some(sel) = self.selection.as_mut().filter(|s| s.awaiting_end) else {
+			return;
+		};
+		let screen = term.screen();
+		let Some(caret) = screen.input_caret() else {
+			if screen.input_start().is_none() {
+				self.selection = None;
+			}
+			return;
+		};
+		if screen.input_home(caret) != Some(sel.home) {
+			self.selection = None;
+		} else if caret > sel.head {
+			sel.head = caret;
+			sel.awaiting_end = false;
+			sel.show(term.screen_mut());
+		}
+	}
+
 	/// The shell moves by the unmodified key. The grid owns the highlight,
 	/// so shells without bindings for shifted keys never insert their suffixes.
 	fn select_input(&mut self, term: &mut Terminal, key: TermKey, mods: Mods) -> bool {
@@ -32,38 +75,38 @@ impl Typing {
 		{
 			return false;
 		}
+		self.reconcile_end(term);
 		let screen = term.screen();
 		let Some(caret) = screen.input_caret() else {
 			return false;
 		};
+		let Some(home) = screen.input_home(caret) else {
+			return false;
+		};
 		let mut sel = self
 			.selection
-			.filter(|_| screen.has_selection())
-			.unwrap_or(InputSelection { anchor: caret, head: caret });
-		let next = if matches!(key, TermKey::Home | TermKey::End) {
-			screen.input_edge(sel.head, key == TermKey::End)
-		} else {
-			screen.input_step(sel.head, key == TermKey::Right)
+			.filter(|s| s.home == home && (s.anchor == s.head || screen.has_selection()))
+			.unwrap_or(InputSelection { home, anchor: caret, head: caret, awaiting_end: false });
+		let next = match key {
+			TermKey::Home => Some(home),
+			// We can predict back to the anchor even before an echo.
+			// Painted cells beyond that are only a reason to ask the shell.
+			TermKey::End => Some(sel.head.max(sel.anchor)),
+			_ => screen.input_step(sel.head, key == TermKey::Right),
 		};
-		let Some(head) = next.filter(|&head| head != sel.head) else {
+		let Some(head) = next else {
 			return true;
 		};
-		sel.head = head;
-		if head == sel.anchor {
-			term.screen_mut().clear_selection();
-			self.selection = None;
-		} else {
-			let first = head.min(sel.anchor);
-			let last = head.max(sel.anchor);
-			// Screen selections include both endpoint cells, unlike carets.
-			let end = if last.1 == 0 {
-				(last.0 - 1, screen.cols() - 1)
-			} else {
-				(last.0, last.1 - 1)
-			};
-			term.screen_mut().select(first, end);
-			self.selection = Some(sel);
+		let awaiting_end = key == TermKey::End && screen.input_step(head, true).is_some();
+		if head == sel.head && awaiting_end == sel.awaiting_end {
+			return true;
 		}
+		sel.head = head;
+		sel.awaiting_end = awaiting_end;
+		sel.show(term.screen_mut());
+		// Even a collapsed selection predicts the next key's anchor until
+		// the shell catches up.
+		self.selection = Some(sel);
 		send_key(term, key, Mods::EMPTY, None);
 		true
 	}
@@ -529,6 +572,9 @@ fn perform(doc: &mut Document, root: NodeId, pressed: &KeyPress, press: Press) -
 		match press {
 			Press::App | Press::Text => return,
 			Press::Copy => {
+				if let Some(term) = term.as_deref_mut() {
+					grid.typing.reconcile_end(term);
+				}
 				if !grid.copy(ui, term.as_deref()) {
 					return;
 				}

@@ -59,6 +59,7 @@ pub mod flyout;
 pub mod input;
 pub mod menu;
 mod opening;
+pub(super) use opening::viewer_bound;
 pub mod ops;
 pub mod order;
 pub mod phone;
@@ -1947,7 +1948,9 @@ pub fn poll(app: &mut Tern) {
 				}
 			},
 			Effect::Moved(host, from, to) => {
-				file::moved(app, &FileRef { host, path: from }, &FileRef { host, path: to });
+				let (from, to) = (FileRef { host, path: from }, FileRef { host, path: to });
+				opening::moved(app, &from, &to);
+				file::moved(app, &from, &to);
 				render = true;
 			},
 			Effect::Removed(host, path) => {

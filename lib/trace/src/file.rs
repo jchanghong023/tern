@@ -67,6 +67,22 @@ struct Disk {
 	failed: bool,
 }
 
+/// Two writers rotating the same log can strand one on the old generation.
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
+	if a == b {
+		return true;
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::MetadataExt;
+		matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
+	}
+	#[cfg(not(unix))]
+	{
+		matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+	}
+}
+
 impl LogFile {
 	/// Starts each configured writer independently. Keep the regular file's
 	/// failure for the subscriber to report even if the error file opened.
@@ -75,18 +91,29 @@ impl LogFile {
 		error_dir: Option<&Path>,
 		role: &str,
 	) -> (Option<Self>, Option<io::Error>) {
-		let (normal, unopened) = match dir.map(|root| Shared::start(root, role)).transpose() {
+		let start = |root: &Path| {
+			fs::create_dir_all(root)?;
+			Shared::start(root, role)
+		};
+		let (normal, unopened) = match dir.map(start).transpose() {
 			Ok(normal) => (normal, None),
 			Err(e) => (None, Some(e)),
 		};
 		let errors = error_dir
 			.filter(|root| Some(*root) != dir)
 			.and_then(|root| {
-				Shared::start(root, role)
+				fs::create_dir_all(root)
+					.and_then(|()| {
+						if dir.is_some_and(|dir| same_dir(dir, root)) {
+							return Ok(None);
+						}
+						Shared::start(root, role).map(Some)
+					})
 					.inspect_err(|e| {
 						crate::errln!("stencil-trace: cannot open error log in {}: {e}", root.display());
 					})
 					.ok()
+					.flatten()
 			});
 		if normal.is_none() && errors.is_none() {
 			return (None, unopened);
@@ -94,10 +121,6 @@ impl LogFile {
 		let log = Self { normal, errors };
 		let _ = LOG.set(log.clone());
 		(Some(log), unopened)
-	}
-
-	pub fn has_error_file(&self) -> bool {
-		self.errors.is_some()
 	}
 
 	fn outputs(&self) -> impl Iterator<Item = &Shared> {
@@ -112,7 +135,6 @@ impl LogFile {
 impl Shared {
 	/// A stalled error volume must not block the regular writer.
 	fn start(dir: &Path, role: &str) -> io::Result<Arc<Self>> {
-		fs::create_dir_all(dir)?;
 		let disk = Disk::open(dir.join(format!("{role}.log")))?;
 		let shared = Arc::new(Self {
 			pending: Mutex::new(Pending::default()),

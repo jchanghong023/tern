@@ -182,17 +182,26 @@ static CONTEXT: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 pub fn log_tail(path: &Path, max: usize) -> io::Result<String> {
 	use std::io::{Read as _, Seek as _, SeekFrom};
 	let mut file = fs::File::open(path)?;
-	let start = file.metadata()?.len().saturating_sub(max as u64);
+	// Include the preceding byte to distinguish a whole first line from a
+	// fragment.
+	let limit = (max as u64).saturating_add(1);
+	let start = file.metadata()?.len().saturating_sub(limit);
 	file.seek(SeekFrom::Start(start))?;
 	let mut bytes = Vec::new();
-	file.take(max as u64).read_to_end(&mut bytes)?;
+	file.take(limit).read_to_end(&mut bytes)?;
 	let mut tail = bytes.as_slice();
-	if start > 0
-		&& let Some(n) = tail.iter().position(|&b| b == b'\n')
-	{
-		tail = &tail[n + 1..];
+	if tail.len() > max {
+		let skip = tail
+			.iter()
+			.position(|&b| b == b'\n')
+			.filter(|&n| n + 1 < tail.len());
+		tail = &tail[skip.map_or(1, |n| n + 1)..];
 	}
-	Ok(tilde(&String::from_utf8_lossy(tail), home().as_deref()))
+	let mut text = tilde(&String::from_utf8_lossy(tail), home().as_deref());
+	if text.len() > max {
+		text.drain(..text.ceil_char_boundary(text.len() - max));
+	}
+	Ok(text)
 }
 
 /// Where this process writes its reports, once [`enable`] ran.
@@ -261,10 +270,41 @@ pub fn crash_context(key: &str, value: &str) {
 	context.insert(key.to_owned(), value.to_owned());
 }
 
-/// Root for errors and saved reports, normally the regular log directory.
-pub fn log_dir() -> Option<&'static Path> {
+/// Separate error log, if configured. It can be readable even if reports
+/// have to be saved elsewhere.
+pub fn error_log_dir() -> Option<&'static Path> {
 	let home = crate::native::HOME.get()?;
-	home.error_dir.as_deref().or(home.dir.as_deref())
+	home.error_dir.as_deref().filter(|root| {
+		!home
+			.dir
+			.as_deref()
+			.is_some_and(|dir| crate::file::same_dir(root, dir))
+	})
+}
+
+/// Root for saved reports. Probe directory creation independently of the
+/// role's file: that file alone may be blocked, or the CLI may not log.
+pub fn log_dir() -> Option<&'static Path> {
+	static ROOT: OnceLock<Option<&Path>> = OnceLock::new();
+	let home = crate::native::HOME.get()?;
+	*ROOT.get_or_init(|| {
+		let regular = home.dir.as_deref();
+		let Some(errors) = error_log_dir() else {
+			return regular;
+		};
+		if regular.is_some() {
+			let now = jiff::Timestamp::now().as_nanosecond();
+			let probe = errors.join(format!(".report-{}-{now}", std::process::id()));
+			if fs::create_dir_all(errors)
+				.and_then(|()| fs::create_dir(&probe))
+				.is_err()
+			{
+				return regular;
+			}
+			let _ = fs::remove_dir(probe);
+		}
+		Some(errors)
+	})
 }
 
 /// The folder this process's reports go to, and the one an uploader reads

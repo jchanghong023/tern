@@ -33,7 +33,7 @@ const CAP: u64 = 512 << 10;
 pub fn path() -> Option<PathBuf> {
 	std::env::var_os("TERN_ERROR_LOG_DIR")
 		.filter(|dir| !dir.is_empty())
-		.map(PathBuf::from)
+		.map(|dir| stencil_trace::crash::log_dir().map_or_else(|| PathBuf::from(dir), Path::to_owned))
 		.or_else(|| Env::current().state_dir("Tern"))
 		.map(|dir| dir.join(FILE))
 }

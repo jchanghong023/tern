@@ -6,7 +6,7 @@ export CENTOS7_CACHE=${CENTOS7_CACHE:-$HOME/centos7-compat/tern-cache}
 src=$(cd -- "$(dirname -- "$0")" && pwd -P)
 jail=$(mktemp -d /var/tmp/tern-storage.XXXXXXXX)
 trap 'rmdir -- "$jail"' EXIT
-unshare --mount --uts --propagation private /bin/bash -seu -- "$src" "$jail" <<'HARNESS'
+unshare --mount --uts --propagation private /bin/bash -seu -- "$src" "$jail" "${1-}" <<'HARNESS'
 src=$1
 jail=$2
 umask 022
@@ -50,7 +50,11 @@ cat >'bundle path/bin/tern' <<'PROBE'
 #!/bin/sh
 set -eu
 root=${0%/bin/tern}
-[ "$TERN_CENTOS7_BIN/tern" -ef '/install path/tern' ]
+if [ -n "${EXPECTED_LAUNCHER-}" ]; then
+    [ "$(readlink "$TERN_CENTOS7_BIN/tern")" = "$EXPECTED_LAUNCHER" ]
+else
+    [ "$TERN_CENTOS7_BIN/tern" -ef '/install path/tern' ]
+fi
 [ "$VK_LOADER_LAYERS_DISABLE" = '*' ]
 [ "$STENCIL_DISPLAY_SERVER:$STENCIL_GPU_API:$STENCIL_GPU" = x11:vulkan:cpu ]
 [ "$TERN_CENTOS7_DATA_DIRS" = /usr/local/share:/usr/share ]
@@ -126,6 +130,36 @@ printf '%s\n' "$STENCIL_WEBKIT_DATA_DIR/WebKitHost" > /capture/profile
 exec "$STENCIL_WEBKIT_DIR/ABHost" --data-dir "$STENCIL_WEBKIT_DATA_DIR/WebKitHost"
 PROBE
 chmod 755 'bundle path/bin/'*
+# Reproduce the ELF-to-shell handoff with fd 3 already at the payload.
+# Replace the symlink's target after opening it, before launch.sh reads it.
+cp "$src/launch.sh" launch.sh
+echo pinned >'bundle path/version'
+tar -C 'bundle path' -czf payload .
+read -r sha _ < <(sha256sum payload)
+for suffix in '' ' (deleted)'; do
+    target="/capture/installed tern$suffix"
+    ln -sf -- "$target" capture/alias
+    for action in keep replace remove; do
+        cp payload ".$target"
+        env -i PATH=/usr/sbin:/usr/bin:/bin HOME=/home EXPECTED_LAUNCHER="$target" \
+            XDG_CACHE_HOME="/capture/cache-$action$suffix" \
+            chroot --userspec="$uid:$uid" --groups="$uid" . /bin/sh -ec '
+                exec 3</capture/alias
+                case $1 in
+                    replace)
+                        cp /bin/true /capture/new
+                        mv -fT /capture/new "$EXPECTED_LAUNCHER" ;;
+                    remove) rm "$EXPECTED_LAUNCHER" ;;
+                esac
+                exec /bin/sh /launch.sh "$2" --version
+            ' sh "$action" "$sha" >capture/version
+        [[ $(<capture/version) == pinned ]]
+    done
+done
+if [[ $3 == --launcher-only ]]; then
+    echo 'CentOS 7 launcher replacement checks passed'
+    exit 0
+fi
 pack() {
     printf '%s\n' "$1" >'bundle path/version'
     bash "$src/wrap.sh" 'bundle path' 1 'install path/tern.new'

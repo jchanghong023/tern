@@ -3,7 +3,17 @@
 set -eu
 payload_sha=$1
 shift
-launcher=$(/usr/bin/readlink /proc/self/fd/3)
+launcher=$(/usr/bin/readlink -n /proc/self/fd/3 && printf .)
+launcher=${launcher%.}
+# Linux appends one marker to an unlinked dentry. A real name can end
+# that way too. If replacement raced the inode check, reread before stripping.
+case $launcher in
+    *' (deleted)')
+        if ! [ "$launcher" -ef /proc/self/fd/3 ]; then
+            launcher=$(/usr/bin/readlink /proc/self/fd/3)
+            launcher=${launcher%' (deleted)'}
+        fi ;;
+esac
 unset TERN_CENTOS7_ALT_SOCKET
 
 # The terminal restores these before launching the user's shell. Only fixed

@@ -15,14 +15,14 @@ versions (`src/changelog.rs`).
 
 ### Added
 
-- Shift+Home and Shift+End select to the start or end of the command line at an integrated shell prompt
+- Shift+Home and Shift+End select to the start or end of the command at an integrated shell prompt, excluding suggestions and right prompts
 
 #### Linux
 
 - The X11 sidebar shows the current IBus input method, with a reconnect button and a menu to copy diagnostics or restart Tern
 - The CentOS offline bundle includes ABKit 0.2.11 for browser blocks and splits, with smaller page updates on older X11 servers. Websites still need network access. The browser runs without a sandbox; visit only trusted content. ABHost failures do not fall back, and per-page custom proxies are unsupported
 - CentOS runs in fast mode from one file: replace `tern` and run `tern restart` to upgrade the daemon and windows while terminal programs keep running
-- With `OMP_CONFIG_ROOT`, CentOS stores data under `tern/`, shares settings, separates sessions and managed tools by host and caches in shared memory
+- With `OMP_CONFIG_ROOT`, CentOS shares settings across hosts, keeps sessions and tools separate, and includes both regular and error logs in `tern report`
 - CentOS includes Chinese fallback fonts, checks for a usable UTF-8 locale and keeps typing with IBus when switching fields
 - CentOS prefers Unicode text from Windows clipboards, handles Windows line endings and allows more time for large pastes
 - On CentOS, `tern --diagnose` reports CPU, memory, X11 capabilities, keyboard mappings and tcsh compatibility without starting Tern
@@ -41,11 +41,11 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
-- Files: opening a file from a slow folder no longer freezes the window, and late results no longer replace newer selections
+- Files: slow opens follow renames, keep dropped files in their splits and no longer block the window or take focus from a newer selection or search
 
 #### Linux
 
-- Chinese input with IBus on X11 recovers after a stalled connection or service restart without switching windows or restarting Tern
+- Chinese input with IBus on X11 recovers after a stalled connection or service restart without dropping queued keystrokes
 - The CentOS offline bundle no longer prints dead_hamza keysym errors at startup
 
 ### Removed

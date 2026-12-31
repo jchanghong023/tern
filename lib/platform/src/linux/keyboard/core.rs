@@ -20,6 +20,24 @@ const MOD1: u32 = 8;
 const MOD2: u32 = 16;
 const MOD4: u32 = 64;
 
+/// Legacy X11 Cyrillic and Greek blocks (keysymdef.h), not Unicode
+/// codepoints. Keep text input working even without libxkbcommon.
+pub(super) fn legacy_char(sym: u32) -> Option<char> {
+	let (start, text) = match sym {
+		0x6a1..=0x6bf => (0x6a1, "ђѓёєѕіїјљњћќґўџ№ЂЃЁЄЅІЇЈЉЊЋЌҐЎЏ"),
+		0x6c0..=0x6df => (0x6c0, "юабцдефгхийклмнопярстужвьызшэщчъ"),
+		0x6e0..=0x6ff => (0x6e0, "ЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ"),
+		0x7a1..=0x7bb => (0x7a1, "ΆΈΉΊΪ\0ΌΎΫ\0Ώ\0\0΅―\0άέήίϊΐόύϋΰώ"),
+		0x7c1..=0x7d9 => (0x7c1, "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣ\0ΤΥΦΧΨΩ"),
+		0x7e1..=0x7f9 => (0x7e1, "αβγδεζηθικλμνξοπρσςτυφχψω"),
+		_ => return None,
+	};
+	text
+		.chars()
+		.nth((sym - start) as usize)
+		.filter(|&ch| ch != '\0')
+}
+
 /// The two shift levels of a key in the current group.
 #[derive(Clone, Copy)]
 pub(super) struct Levels {
@@ -34,11 +52,36 @@ impl Levels {
 		if shifted != k::NoSymbol {
 			return Self { base, shifted };
 		}
-		match base {
-			k::A..=k::Z | 0xc0..=0xd6 | 0xd8..=0xde => Self { base: base + 32, shifted: base },
-			k::a..=k::z | 0xe0..=0xf6 | 0xf8..=0xfe => Self { base, shifted: base - 32 },
-			_ => Self { base, shifted: base },
-		}
+		Self::case_pair(base)
+	}
+
+	fn case_pair(sym: u32) -> Self {
+		let (base, shifted) = match sym {
+			k::A..=k::Z | 0xc0..=0xd6 | 0xd8..=0xde | 0x7c1..=0x7d2 | 0x7d4..=0x7d9 => (sym + 32, sym),
+			k::a..=k::z | 0xe0..=0xf6 | 0xf8..=0xfe | 0x7e1..=0x7f2 | 0x7f4..=0x7f9 => (sym, sym - 32),
+			0x7f3 => (sym, k::Greek_SIGMA),
+			0x7a1..=0x7a5 | 0x7a7..=0x7a9 | 0x7ab => (sym + 16, sym),
+			0x7b1..=0x7b5 | 0x7b7..=0x7b9 | 0x7bb => (sym, sym - 16),
+			0x6a1..=0x6af => (sym, sym + 16),
+			0x6b1..=0x6bf => (sym - 16, sym),
+			0x6c0..=0x6df => (sym, sym + 32),
+			0x6e0..=0x6ff => (sym - 32, sym),
+			0x0100_0100..=0x0110_ffff => {
+				let Some(ch) = char::from_u32(sym - 0x0100_0000) else {
+					return Self { base: sym, shifted: sym };
+				};
+				let mut lower = ch.to_lowercase();
+				let mut upper = ch.to_uppercase();
+				match (lower.next(), lower.next(), upper.next(), upper.next()) {
+					(Some(lo), None, Some(hi), None) => {
+						(0x0100_0000 | u32::from(lo), 0x0100_0000 | u32::from(hi))
+					},
+					_ => (sym, sym),
+				}
+			},
+			_ => (sym, sym),
+		};
+		Self { base, shifted }
 	}
 
 	fn select(self, mods: u32, masks: &Masks) -> u32 {
@@ -46,9 +89,7 @@ impl Levels {
 		if (k::KP_Space..=k::KP_Equal).contains(&self.shifted) {
 			shift ^= mods & masks.num != 0;
 		} else if mods & LOCK != 0 && masks.shift_lock == 0 && self.base != self.shifted {
-			let lower = char::from_u32(self.base);
-			let upper = char::from_u32(self.shifted);
-			shift ^= lower.is_some_and(|ch| ch.is_lowercase() && ch.to_uppercase().next() == upper);
+			shift ^= Self::case_pair(self.base).shifted == self.shifted;
 		}
 		if shift { self.shifted } else { self.base }
 	}
@@ -101,6 +142,7 @@ struct Masks {
 	super_key:  u32,
 	num:        u32,
 	mode:       u32,
+	level3:     u32,
 	shift_lock: u32,
 }
 
@@ -147,7 +189,8 @@ impl CoreKeymap {
 						Some(k::Alt_L | k::Alt_R | k::Meta_L | k::Meta_R) => masks.alt |= bit,
 						Some(k::Super_L | k::Super_R) => masks.super_key |= bit,
 						Some(k::Num_Lock) => masks.num |= bit,
-						Some(k::Mode_switch | k::ISO_Level3_Shift) => masks.mode |= bit,
+						Some(k::Mode_switch) => masks.mode |= bit,
+						Some(k::ISO_Level3_Shift) => masks.level3 |= bit,
 						Some(k::Shift_Lock) => masks.shift_lock |= bit,
 						_ => {},
 					}
@@ -188,24 +231,39 @@ impl CoreKeymap {
 	}
 
 	pub fn levels(&self, code: u32) -> Option<Levels> {
+		self.pair(code, false)
+	}
+
+	fn pair(&self, code: u32, apply_level3: bool) -> Option<Levels> {
 		let row = self.row(code.checked_add(EVDEV_OFFSET)?)?;
 		let (_, [base, latched, locked]) = self.state.get();
-		let group = if self.effective() & self.masks.mode != 0 {
+		let mods = self.effective();
+		let level3 = mods & self.masks.level3 != 0;
+		let group = if !level3 && mods & self.masks.mode != 0 {
 			1
 		} else {
 			base.wrapping_add(latched).wrapping_add(locked) & 3
 		};
-		let offset = group as usize * 2;
-		let pair = row
-			.get(offset..)
-			.filter(|r| r.first().is_some_and(|&s| s != k::NoSymbol))
-			.unwrap_or(row);
+		let at = |offset: usize| {
+			row.get(offset..)
+				.filter(|r| r.first().is_some_and(|&s| s != k::NoSymbol))
+		};
+		// XKB §12.4 puts the first two levels of both groups first,
+		// then the extra levels. Traditional four-column maps instead
+		// use the second pair directly. Mod5 can contain both switches.
+		let mut pair = at(group as usize * 2).unwrap_or(row);
+		if apply_level3 && level3 {
+			pair = (if group == 1 { at(6) } else { None })
+				.or_else(|| at(4))
+				.or_else(|| at(2))
+				.unwrap_or(pair);
+		}
 		let &base = pair.first().filter(|&&s| s != k::NoSymbol)?;
 		Some(Levels::new(base, pair.get(1).copied().unwrap_or(k::NoSymbol)))
 	}
 
 	pub fn sym(&self, code: u32) -> Option<u32> {
-		Some(self.levels(code)?.select(self.effective(), &self.masks))
+		Some(self.pair(code, true)?.select(self.effective(), &self.masks))
 	}
 }
 
@@ -215,12 +273,69 @@ mod tests {
 	use crate::linux::keyboard::{Key, Keyboard, Map, StateFrom, Typed, us, virtual_key};
 
 	// The first wire key deliberately lands on the US Escape position.
-	fn keyboard(rows: &[[u32; 4]], modifiers: &[u8]) -> Keyboard {
+	fn keyboard<const N: usize>(rows: &[[u32; N]], modifiers: &[u8]) -> Keyboard {
 		Keyboard {
 			map:   Map::Us(us::Us::default()),
 			state: StateFrom::Core,
-			core:  Some(Box::new(CoreKeymap::new(9, 4, rows.as_flattened().to_vec(), modifiers))),
+			core:  Some(Box::new(CoreKeymap::new(9, N, rows.as_flattened().to_vec(), modifiers))),
 		}
+	}
+
+	#[test]
+	fn drag_escape_follows_the_wire_mapping_and_active_level() {
+		let kb = keyboard(&[[k::Right, 0], [k::Escape, k::Home]], &[]);
+		assert!(!kb.is_core_escape(9));
+		assert!(kb.is_core_escape(10));
+		kb.set_modifiers([SHIFT, 0, 0], [0; 3]);
+		assert!(!kb.is_core_escape(10));
+	}
+
+	#[test]
+	fn caps_lock_inverts_explicit_and_inferred_legacy_case_pairs() {
+		let mut kb = keyboard(
+			&[
+				[k::Greek_alpha, k::Greek_ALPHA],
+				[k::Cyrillic_a, k::Cyrillic_A],
+				[k::Greek_ALPHA, 0],
+				[k::Cyrillic_a, 0],
+			],
+			&[],
+		);
+		for (mods, greek, cyrillic) in
+			[(0, "α", "а"), (SHIFT, "Α", "А"), (LOCK, "Α", "А"), (SHIFT | LOCK, "α", "а")]
+		{
+			kb.set_modifiers([mods, 0, 0], [0; 3]);
+			for (code, expected) in (1..).zip([greek, cyrillic, greek, cyrillic]) {
+				assert_eq!(kb.typed(code), Typed::Text(expected.into()));
+			}
+		}
+	}
+
+	#[test]
+	fn altgr_uses_extra_levels_without_changing_the_physical_key() {
+		let mut kb = keyboard(
+			&[
+				[k::q, k::Q, k::q, k::Q, k::at, k::numbersign],
+				[k::ISO_Level3_Shift, 0, 0, 0, 0, 0],
+				[k::Mode_switch, 0, 0, 0, 0, 0],
+				[k::q, k::Q, k::a, k::A, k::at, 0],
+			],
+			&[0, 0, 0, 0, 0, 0, 11, 10],
+		);
+		kb.set_modifiers([128, 0, 0], [0; 3]);
+		assert_eq!(kb.typed(1), Typed::Text("@".into()));
+		assert_eq!(kb.unshifted(1), Some('q'));
+		assert_eq!(virtual_key(kb.physical(1)), Code::KeyQ);
+		kb.set_modifiers([128 | SHIFT, 0, 0], [0; 3]);
+		assert_eq!(kb.typed(1), Typed::Text("#".into()));
+		kb.set_modifiers([MOD4, 0, 0], [0; 3]);
+		assert_eq!(kb.typed(4), Typed::Text("a".into()));
+
+		let mut short = keyboard(&[[k::q, k::Q, k::at, 0], [k::ISO_Level3_Shift, 0, 0, 0]], &[
+			0, 0, 0, 0, 0, 0, 0, 10,
+		]);
+		short.set_modifiers([128, 0, 0], [0; 3]);
+		assert_eq!(short.typed(1), Typed::Text("@".into()));
 	}
 
 	#[test]
@@ -254,6 +369,7 @@ mod tests {
 	fn function_keys_and_backtab_use_the_active_level() {
 		let mut rows: Vec<_> = (k::F1..=k::F12).map(|sym| [sym, 0, 0, 0]).collect();
 		rows.push([k::Tab, k::ISO_Left_Tab, 0, 0]);
+		rows[0][1] = k::F2;
 		let kb = keyboard(&rows, &[]);
 		for n in 1..=12u8 {
 			let code = u32::from(n);
@@ -261,6 +377,8 @@ mod tests {
 			assert_eq!(virtual_key(kb.physical(code)), Code::function_key(n).unwrap());
 		}
 		kb.set_modifiers([SHIFT, 0, 0], [0; 3]);
+		assert_eq!(kb.key(1, kb.held()), Key::F(2));
+		assert_eq!(virtual_key(kb.physical(1)), Code::F1);
 		assert_eq!(kb.sym(13), k::ISO_Left_Tab);
 		assert_eq!(kb.key(13, kb.held()), Key::Tab);
 		assert!(kb.held().shift);

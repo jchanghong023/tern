@@ -154,13 +154,6 @@ pub fn install(config: Config<'_>) {
 		LevelFilter::OFF
 	});
 	let spool = config.file && (log.is_some() || error_dir.is_some());
-	// A blocked error file need not prevent saving reports alongside it.
-	// Fall back only if the directory itself is unavailable.
-	let error_dir = error_dir.filter(|root| {
-		Some(root) == dir.as_ref()
-			|| log.as_ref().is_none_or(file::LogFile::has_error_file)
-			|| root.is_dir()
-	});
 	let log_layer = log.map(|log| {
 		LogCallbacks::<_, true>(
 			fmt::layer()

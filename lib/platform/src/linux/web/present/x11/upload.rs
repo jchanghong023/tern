@@ -24,13 +24,16 @@ impl Upload {
 	/// requests already sent to that same child still count until delivered.
 	pub fn place(&mut self, crop: WebRect, force: bool) {
 		if force || self.crop != crop {
-			self.crop = crop;
+			// Repeated exposures of the same page must not starve its lower rows.
+			if self.crop != crop {
+				self.next = 0;
+				self.crop = crop;
+			}
 			self.rows.clear();
 			self
 				.rows
 				.resize(crop.height as usize, crop.x..crop.x + crop.width);
 			self.pending = self.rows.len();
-			self.next = 0;
 		}
 	}
 
@@ -148,6 +151,16 @@ mod tests {
 		assert_eq!(upload.take(100), Some(rect(3, 1, 1, 1)));
 		assert_eq!(upload.take(100), Some(rect(2, 3, 3, 2)));
 		assert!(!upload.ready());
+	}
+
+	#[test]
+	fn repeated_exposure_still_reaches_the_bottom_of_a_large_page() {
+		let mut upload = Upload::default();
+		let crop = rect(5, 10, 1024, 768);
+		for y in (10..778).step_by(32) {
+			upload.place(crop, true);
+			assert_eq!(upload.take(BATCH_PIXELS), Some(rect(5, y, 1024, 32)));
+		}
 	}
 
 	#[test]

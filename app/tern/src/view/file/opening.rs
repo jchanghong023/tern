@@ -469,6 +469,7 @@ fn bind_target(app: &mut Tern, id: u64, file: FileRef, route: Route, head: Optio
 		}
 	};
 	app.session.bind_file_body(id, body);
+	crate::view::files::viewer_bound(app, id, route.epoch);
 }
 
 /// Opens a file's source directly, bypassing specialized viewers.

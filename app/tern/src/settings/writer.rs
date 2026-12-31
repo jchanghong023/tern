@@ -14,11 +14,13 @@ use stencil_thread::Wake;
 /// it fail.
 pub(super) struct Save {
 	/// The folder `settings.json` goes in.
-	pub dir:     PathBuf,
+	pub dir:           PathBuf,
 	/// The settings off their defaults (`Settings::changes`).
-	pub changes: Value,
+	pub changes:       Value,
+	/// Whether this save explicitly changes the shared ACP choice.
+	pub edit_auto_acp: bool,
 	/// Woken when the write fails.
-	pub wake:    Wake,
+	pub wake:          Wake,
 }
 
 /// What the savers and the thread share.
@@ -45,13 +47,19 @@ static STARTED: LazyLock<bool> = LazyLock::new(|| {
 });
 
 /// Hands `save` to the thread.
-pub(super) fn queue(save: Save) {
+pub(super) fn queue(mut save: Save) {
 	if !*STARTED {
 		write(save);
 		return;
 	}
 	let (state, signal) = &*STATE;
-	state.lock().queued = Some(save);
+	let mut state = state.lock();
+	// Coalescing a later font change must not discard a pending ACP edit.
+	save.edit_auto_acp |= state
+		.queued
+		.as_ref()
+		.is_some_and(|s| s.dir == save.dir && s.edit_auto_acp);
+	state.queued = Some(save);
 	signal.notify_all();
 }
 
@@ -87,7 +95,7 @@ fn run() {
 
 /// Writes `save`, keeping and reporting a failure.
 fn write(save: Save) {
-	let Err(error) = super::write(&save.dir, save.changes) else {
+	let Err(error) = super::ui_state::save(&save.dir, save.changes, save.edit_auto_acp) else {
 		return;
 	};
 	tracing::error!(%error, "cannot save settings");

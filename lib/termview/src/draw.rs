@@ -121,6 +121,7 @@ impl Grid {
 	/// display offset to the rows the viewport needs.
 	pub fn draw(&mut self, ui: &mut Document, term: &mut Terminal) {
 		let _span = tracing::trace_span!("grid_update", root = ?self.root).entered();
+		self.typing.reconcile_end(term);
 		let Some(m) = self.sizing.metrics else {
 			return;
 		};

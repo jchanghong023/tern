@@ -160,7 +160,11 @@ pub(super) fn restore(dir: &Path, values: &mut Object) -> io::Result<()> {
 /// the settings did not read ([`super::keep_unread`]). A file whose content
 /// would not change is not written, so moving a pane neither rewrites nor
 /// reformats a hand-edited `settings.json`.
-pub(super) fn save(dir: &Path, mut changes: Object) -> io::Result<()> {
+pub(super) fn save(dir: &Path, changes: Value, edit_auto_acp: bool) -> io::Result<()> {
+	let _span = tracing::debug_span!("settings_save", path = %dir.display()).entered();
+	let Value::Object(mut changes) = changes else {
+		unreachable!("settings serialize as an object")
+	};
 	let local = take(&mut changes);
 	let state_path = path(dir);
 	let mut state = read(&state_path)?;
@@ -172,6 +176,20 @@ pub(super) fn save(dir: &Path, mut changes: Object) -> io::Result<()> {
 	let mut old = read(&config)?;
 	let previous = old.clone();
 	take(&mut old);
+	// Another host may have enabled or disabled ACP since this window loaded.
+	// A missing key on disk is also a choice: do not resurrect a stale opt-in.
+	if !edit_auto_acp {
+		if let Some(value) = old.get("agents").and_then(|a| a.get("auto_acp")) {
+			changes
+				.entry("agents")
+				.or_insert_with(|| Value::Object(Object::new()))["auto_acp"] = value.clone();
+		} else if let Some(Value::Object(agents)) = changes.get_mut("agents") {
+			agents.shift_remove("auto_acp");
+			if agents.is_empty() {
+				changes.shift_remove("agents");
+			}
+		}
+	}
 	super::keep_unread(&mut changes, old, &[], &Settings::default());
 	if previous != changes {
 		replace(&config, &changes)?;

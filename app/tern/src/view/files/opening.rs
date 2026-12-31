@@ -26,10 +26,10 @@ pub(super) enum Source {
 
 #[derive(Default)]
 pub(super) struct Queue {
-	preview:     Option<Pending>,
-	explicit:    Vec<Pending>,
-	ticket:      u64,
-	last_opened: u64,
+	preview:    Option<Pending>,
+	explicit:   Vec<Pending>,
+	ticket:     u64,
+	foreground: u64,
 }
 
 struct Batch {
@@ -49,6 +49,7 @@ struct Context {
 	focus:  Option<PaneAt>,
 	target: Option<PaneAt>,
 	root:   Option<RootKey>,
+	keys:   Option<stencil_ui::NodeId>,
 }
 
 struct PaneAt {
@@ -72,6 +73,7 @@ impl Context {
 		Self {
 			tab:    app.session.tab().map(|tab| tab.id),
 			space:  app.session.current_space().id,
+			keys:   app.ui.focused(),
 			focus:  app.session.focused().map(PaneAt::capture),
 			target: target
 				.and_then(|id| app.session.pane(id))
@@ -104,6 +106,9 @@ impl Batch {
 				(super::phone::is_open(app)
 					|| (super::shows(app) && super::tab(app) == super::FilesTab::Files))
 					&& app.session.files.root().map(|root| &root.key) == self.context.root.as_ref()
+					&& (!matches!(self.source, Source::Tree { .. })
+						|| app.ui.focused() == self.context.keys
+						|| app.ui.focused().is_none())
 			})
 	}
 }
@@ -127,6 +132,11 @@ pub(super) fn start(app: &mut Tern, source: Source, opens: VecDeque<file::Open>)
 	let preview = matches!(first.how, file::Where::Preview | file::Where::Glimpse);
 	cancel_preview(app);
 	app.tree.opens.ticket += 1;
+	// Reserve focus on intent, not completion. A preview only claims it
+	// once opened, since it can still be cancelled.
+	if !preview {
+		app.tree.opens.foreground = app.tree.opens.ticket;
+	}
 	let target = match first.how {
 		file::Where::Split(pane, _) | file::Where::Replace(pane) => Some(pane),
 		_ => None,
@@ -143,6 +153,68 @@ pub(super) fn start(app: &mut Tern, source: Source, opens: VecDeque<file::Open>)
 		taken: false,
 	};
 	advance(app, batch, None);
+}
+
+/// A header-selected viewer replaces the file body in place. Only retire
+/// the exact epoch it bound; a retargeted pane must still fail `current`.
+pub(in crate::view) fn viewer_bound(app: &mut Tern, id: u64, epoch: u64) {
+	let queue = &mut app.tree.opens;
+	for pending in queue.preview.iter_mut().chain(&mut queue.explicit) {
+		let context = &mut pending.batch.context;
+		for at in context.focus.iter_mut().chain(&mut context.target) {
+			if at.id == id && at.epoch == Some(epoch) {
+				at.epoch = None;
+			}
+		}
+	}
+}
+
+impl Pending {
+	fn moved(&mut self, from: &file::FileRef, to: &file::FileRef) -> bool {
+		let follow = |open: &mut file::Open| {
+			let file = &mut open.file;
+			if file.host != from.host {
+				return false;
+			}
+			let Ok(rest) = file.path.strip_prefix(&from.path) else {
+				return false;
+			};
+			file.path = if rest.as_os_str().is_empty() {
+				to.path.clone()
+			} else {
+				to.path.join(rest)
+			};
+			file.host = to.host;
+			true
+		};
+		for open in &mut self.batch.opens {
+			follow(open);
+		}
+		follow(&mut self.work.open)
+	}
+}
+
+/// Drop even a ready reply for the previous name. Keep the batch's
+/// placement, plugin routing stage and drop limit across reidentification.
+pub(super) fn moved(app: &mut Tern, from: &file::FileRef, to: &file::FileRef) {
+	fn restart(app: &mut Tern, Pending { batch, work, .. }: Pending) {
+		if let Some((batch, resolved)) = identify(app, batch, work) {
+			advance(app, batch, resolved);
+		}
+	}
+	if let Some(mut pending) = app.tree.opens.preview.take() {
+		if pending.moved(from, to) {
+			restart(app, pending);
+		} else {
+			app.tree.opens.preview = Some(pending);
+		}
+	}
+	for i in (0..app.tree.opens.explicit.len()).rev() {
+		if app.tree.opens.explicit[i].moved(from, to) {
+			let pending = app.tree.opens.explicit.swap_remove(i);
+			restart(app, pending);
+		}
+	}
 }
 
 pub(super) fn cancel_stale(app: &mut Tern) {
@@ -223,7 +295,7 @@ fn advance(app: &mut Tern, mut batch: Batch, mut resolved: Option<Work>) {
 		return;
 	}
 	batch.background |=
-		!batch.preview && (!batch.current(app) || batch.ticket < app.tree.opens.last_opened);
+		!batch.preview && (!batch.current(app) || batch.ticket < app.tree.opens.foreground);
 	loop {
 		let mut work = if let Some(work) = resolved.take() {
 			work
@@ -412,7 +484,7 @@ fn finish(app: &mut Tern, batch: &mut Batch, how: file::Where, opened: file::Ope
 		return;
 	}
 	if opened != file::Opened::Failed {
-		app.tree.opens.last_opened = batch.ticket;
+		app.tree.opens.foreground = batch.ticket;
 	}
 	if let Source::Tree { focus_editor, .. } = &batch.source {
 		match opened.block() {
@@ -426,4 +498,133 @@ fn finish(app: &mut Tern, batch: &mut Batch, how: file::Where, opened: file::Ope
 	}
 	let target = batch.context.target.as_ref().map(|at| at.id);
 	batch.context = Context::capture(app, &batch.source, target);
+}
+
+#[cfg(all(test, native))]
+mod tests {
+	use super::*;
+	use crate::{
+		layout::Dir,
+		session::{
+			Body, Session,
+			file::{FileRef, Open, Where},
+			notebook::NotebookBlock,
+		},
+		settings::Settings,
+	};
+
+	fn window() -> Tern {
+		Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true))
+	}
+
+	// Substitute a controlled completion before the UI can poll the worker.
+	fn hold(pending: &mut Pending) -> flume::Sender<Option<PathBuf>> {
+		let (tx, rx) = flume::bounded(1);
+		pending.path = rx;
+		tx
+	}
+
+	#[test]
+	fn latest_explicit_open_wins_in_either_completion_order() {
+		for older_first in [true, false] {
+			let mut app = window();
+			let shell = app.session.focus_id();
+			let [a, b] = ["a.rs", "b.rs"].map(|name| FileRef::local(std::env::temp_dir().join(name)));
+			let mut request = |file: &FileRef| {
+				start(&mut app, Source::Direct, [Open::new(file.clone(), Where::Tab)].into());
+				hold(app.tree.opens.explicit.last_mut().unwrap())
+			};
+			let (first, second) = (request(&a), request(&b));
+			if older_first {
+				first.send(Some(a.path.clone())).unwrap();
+				poll(&mut app);
+				assert_eq!(app.session.focus_id(), shell);
+				second.send(Some(b.path.clone())).unwrap();
+			} else {
+				second.send(Some(b.path.clone())).unwrap();
+				poll(&mut app);
+				first.send(Some(a.path.clone())).unwrap();
+			}
+			poll(&mut app);
+			assert_eq!(app.session.active_file(), Some(b));
+			assert_eq!(app.session.blocks_showing(&a).len(), 1);
+		}
+	}
+
+	#[test]
+	fn filter_keeps_focus_when_a_row_preview_is_pending() {
+		let mut app = window();
+		super::super::set_open(&mut app, true);
+		app.render();
+		super::super::focus_rows(&mut app);
+		let file = FileRef::local(std::env::temp_dir().join("preview.rs"));
+		let source = Source::Tree { focus_editor: false, grow: None };
+		start(&mut app, source, [Open::new(file.clone(), Where::Glimpse)].into());
+		let tx = hold(app.tree.opens.preview.as_mut().unwrap());
+		tx.send(Some(file.path)).unwrap();
+		super::super::input::open_filter(&mut app);
+		let input = super::super::input_node(&app);
+		poll(&mut app);
+		assert_eq!(app.ui.focused(), Some(input));
+		assert!(app.session.glimpse().is_none());
+	}
+
+	#[test]
+	fn moved_drop_restarts_identification_and_chains_only_from_the_same_pane() {
+		for retarget in [false, true] {
+			let mut app = window();
+			let shell = app.session.focus_id().unwrap();
+			let old = FileRef::local(std::env::temp_dir().join("old"));
+			let new = FileRef::local(old.path.with_file_name("new"));
+			let opens = ["a.ipynb", "b.rs"]
+				.into_iter()
+				.map(|name| {
+					Open::new(FileRef::local(old.path.join(name)), Where::Split(shell, Dir::Right))
+				})
+				.collect();
+			let drop = Source::Drop {
+				next_split: Some(Dir::Right),
+				limit:      2,
+				finish:     Box::new(|_, taken| assert!(taken)),
+			};
+			start(&mut app, drop, opens);
+			let obsolete = hold(&mut app.tree.opens.explicit[0]);
+			obsolete.send(Some(old.path.join("a.ipynb"))).unwrap();
+			moved(&mut app, &old, &new);
+			assert!(obsolete.is_disconnected());
+			let first = &mut app.tree.opens.explicit[0];
+			let path = new.path.join("a.ipynb");
+			assert_eq!(first.work.open.file.path, path);
+			hold(first).send(Some(path.clone())).unwrap();
+			poll(&mut app);
+			let id = app.session.focus_id().unwrap();
+			let second = &mut app.tree.opens.explicit[0];
+			let file = FileRef::local(new.path.join("b.rs"));
+			assert_eq!(second.work.open.file, file);
+			let tx = hold(second);
+			if retarget {
+				let other = FileRef::local(new.path.join("other.ipynb"));
+				app.session
+					.open_file(&Open::new(other, Where::Replace(id)))
+					.unwrap();
+			}
+			let block = app.session.pane(id).unwrap().file().unwrap();
+			let epoch = block.epoch;
+			let notebook = NotebookBlock::new(block.file.path.clone());
+			app.session
+				.bind_file_body(id, Body::Notebook(Box::new(notebook)));
+			viewer_bound(&mut app, id, epoch);
+			tx.send(Some(file.path.clone())).unwrap();
+			poll(&mut app);
+			let opened = app.session.blocks_showing(&file)[0];
+			let leaves = app.session.tab().unwrap().root.leaves();
+			if retarget {
+				assert_eq!(leaves, [shell, id]);
+				assert_eq!(app.session.focus_id(), Some(id));
+			} else {
+				assert_eq!(leaves, [shell, id, opened]);
+				assert_eq!(app.session.focus_id(), Some(opened));
+			}
+		}
+	}
 }

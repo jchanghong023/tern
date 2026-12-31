@@ -329,7 +329,8 @@ fn agents_settings_load_the_panes_answer_while_a_save_is_stalled() {
 	}
 	let dir = settings::config_dir().expect("private profile");
 	stencil_platform::set_app_identity(Tern::identity());
-	let defaults = Settings::default();
+	let mut defaults = Settings::default();
+	defaults.agents.auto_acp = None; // This window is waiting for the pane's answer.
 	let mut app = Tern::new(session::Session::new(defaults.clone(), dir.clone(), false));
 	std::fs::write(dir.join("settings.json"), br#"{"agents":{"auto_acp":true}}"#)
 		.expect("a pane's first-run answer");
@@ -339,14 +340,13 @@ fn agents_settings_load_the_panes_answer_while_a_save_is_stalled() {
 	let (release_tx, release_rx) = flume::bounded(1);
 	let (released_tx, released_rx) = flume::bounded(1);
 	let timeout = Duration::from_secs(3);
-	defaults
-		.save(Wake::new(move || {
-			writing_tx.send(()).unwrap();
-			released_tx
-				.send(release_rx.recv_timeout(timeout).is_ok())
-				.unwrap();
-		}))
-		.expect("queued settings save");
+	let wake = Wake::new(move || {
+		writing_tx.send(()).unwrap();
+		released_tx
+			.send(release_rx.recv_timeout(timeout).is_ok())
+			.unwrap();
+	});
+	defaults.save(wake, false).expect("queued settings save");
 	writing_rx
 		.recv_timeout(timeout)
 		.expect("writer reached the failure wake");

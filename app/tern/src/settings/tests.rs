@@ -664,6 +664,26 @@ fn switching_agent_chats_on_and_back_off_survives_restart() {
 	}
 }
 
+#[cfg(native)]
+#[test]
+fn unrelated_window_saves_keep_another_hosts_acp_choice() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut other = Settings::load_from(dir.path());
+	for enabled in [true, false] {
+		let mut stale = Settings::load_from(dir.path());
+		other.agents.auto_acp = Some(enabled);
+		write(dir.path(), other.changes().unwrap()).unwrap();
+		stale.font_size += 1;
+		stale.agents.notify_turn_finished = !stale.agents.notify_turn_finished;
+		ui_state::save(dir.path(), stale.changes().unwrap(), false).unwrap();
+		let saved = Settings::load_from(dir.path());
+		assert_eq!(saved.agents.auto_acp, Some(enabled));
+		assert_eq!(saved.font_size, stale.font_size);
+		assert_eq!(saved.agents.notify_turn_finished, stale.agents.notify_turn_finished);
+		other = saved;
+	}
+}
+
 #[test]
 fn old_fold_switches_carry_over_to_the_fold_switches() {
 	let dir = std::env::temp_dir().join(format!("tern-settings-chat-{}", std::process::id()));

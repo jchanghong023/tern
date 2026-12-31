@@ -587,6 +587,7 @@ fn escape_filter(app: &mut Tern) {
 
 /// Opens the filter (⌘F or /).
 pub fn open_filter(app: &mut Tern) {
+	super::opening::cancel_preview(app);
 	end_type_ahead(app);
 	app.tree.filter_on = true;
 	super::sync(app);

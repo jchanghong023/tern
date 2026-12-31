@@ -1631,7 +1631,7 @@ mod tests {
 		let rc = "echo \"RC[$HOME][$home]\"\nset history=100\nset savehist=100\nalias fromrc 'echo \
 		          FROM_RC'\nalias postcmd 'echo USER_POST'\n";
 		fs::write(home.join(".tcshrc"), rc).expect("rc");
-		fs::write(home.join(".cshrc"), "echo FALLBACK\n").expect("fallback");
+		fs::write(home.join(".cshrc"), "echo FALLBACK\nset prompt=\"Base> \"\n").expect("fallback");
 		fs::write(
 			home.join(".login"),
 			"echo \"LOGIN[$HOME]\"\nalias precmd 'echo USER_PRE-$status; set prompt=\"User%?> \"'\n",
@@ -1658,6 +1658,7 @@ mod tests {
 				"echo reverse_\x1b[Z",
 				"echo saved",
 				"echo s\x1b[A",
+				r"/usr/bin/printf '\033]7;file://localhost/child\007'",
 				"cd ..",
 				"exit",
 			],
@@ -1674,6 +1675,11 @@ mod tests {
 		assert_eq!(output.matches(&format!("LOGIN[{path}]")).count(), 1, "{output:?}");
 		assert!(!output.contains("FALLBACK"), "{output:?}");
 		assert!(output.contains(&osc7(&home)) && output.contains(&osc7(&dir)), "{output:?}");
+		let (_, after_child) = output
+			.split_once("\x1b]7;file://localhost/child\x07")
+			.expect("child cwd");
+		let (before_prompt, _) = after_child.split_once("\x1b]133;A").expect("parent prompt");
+		assert!(before_prompt.contains(&osc7(&home)), "{output:?}");
 		assert!(output.contains("\x1b]133;A\x07User1> \x1b]133;B\x07"), "{output:?}");
 		assert!(output.contains("\x1b]133;D;1\x07USER_PRE-1"), "{output:?}");
 		let (prompt, _) = output.split_once("fromrc").expect("first input");
@@ -1699,12 +1705,21 @@ mod tests {
 		assert!(!dir.join("tcsh/.history").exists());
 		assert_eq!(fs::read_to_string(home.join(".tcshrc")).expect("rc"), rc);
 		fs::remove_file(home.join(".tcshrc")).expect("use fallback");
-		for flags in ["no-cwd", "no-prompt-mark"] {
-			let output = run_shell(shell, &["-i"], &home, &home, &dir, "exit\n", flags);
+		fs::write(home.join("activate.csh"), "set prompt=\"(venv) $prompt\"\n").expect("activation");
+		for flags in ["enabled", "no-cwd", "no-prompt-mark"] {
+			let output =
+				run_shell(shell, &["-i"], &home, &home, &dir, "source activate.csh\nexit\n", flags);
 			assert!(output.contains("FALLBACK"), "{output:?}");
 			assert!(!output.contains("LOGIN["), "{output:?}");
 			assert_eq!(output.contains("\x1b]7;"), flags != "no-cwd", "{output:?}");
 			assert_eq!(output.contains("\x1b]133;"), flags != "no-prompt-mark", "{output:?}");
+			if flags == "no-prompt-mark" {
+				assert!(output.contains("(venv) Base> "), "{output:?}");
+			} else {
+				assert!(output.contains("\x1b]133;A\x07(venv) Base> \x1b]133;B\x07"), "{output:?}");
+				assert_eq!(output.matches("\x1b]133;A\x07").count(), 2, "{output:?}");
+				assert_eq!(output.matches("\x1b]133;B\x07").count(), 2, "{output:?}");
+			}
 		}
 		let _ = fs::remove_dir_all(&dir);
 	}

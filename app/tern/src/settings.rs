@@ -2141,7 +2141,7 @@ impl Settings {
 	/// No configuration directory, or the settings do not serialize. A failed
 	/// write comes later from [`save_failure`], waking `wake`.
 	#[cfg(native)]
-	pub fn save(&self, wake: stencil_thread::Wake) -> io::Result<()> {
+	pub fn save(&self, wake: stencil_thread::Wake, edit_auto_acp: bool) -> io::Result<()> {
 		let dir = config_dir().ok_or_else(|| {
 			io::Error::new(
 				io::ErrorKind::NotFound,
@@ -2149,7 +2149,7 @@ impl Settings {
 			)
 		})?;
 		let changes = self.changes().map_err(io::Error::other)?;
-		writer::queue(writer::Save { dir, changes, wake });
+		writer::queue(writer::Save { dir, changes, edit_auto_acp, wake });
 		Ok(())
 	}
 
@@ -2178,7 +2178,7 @@ impl Settings {
 	/// # Errors
 	/// No local storage, or the browser refused the write.
 	#[cfg(wasm)]
-	pub fn save(&self, wake: stencil_thread::Wake) -> io::Result<()> {
+	pub fn save(&self, wake: stencil_thread::Wake, _edit_auto_acp: bool) -> io::Result<()> {
 		let _ = wake;
 		let storage = local_storage().ok_or_else(|| {
 			io::Error::new(
@@ -2331,11 +2331,7 @@ fn prune(values: &mut Map<String, Value>, defaults: &Map<String, Value>, path: &
 /// Write both parts of the snapshot, leaving unchanged files alone.
 #[cfg(native)]
 fn write(dir: &Path, changes: Value) -> io::Result<()> {
-	let _span = tracing::debug_span!("settings_save", path = %dir.display()).entered();
-	let Value::Object(changes) = changes else {
-		unreachable!("settings serialize as an object")
-	};
-	ui_state::save(dir, changes)
+	ui_state::save(dir, changes, true)
 }
 
 /// The window's own settings a plugin UI's `settings` capability reads

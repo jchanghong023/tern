@@ -28,7 +28,7 @@
 //! reach [`Win::ime_done`]. Losing focus or the caret unfocuses and resets
 //! the context; text the server sends a context without focus is dropped.
 //! A server that goes away (its windows are destroyed) or stops answering
-//! (several unanswered presses and a failed probe) is dropped and the
+//! (a failed probe or a full queue of unanswered events) is dropped and the
 //! keys it left unanswered are typed directly. Retry even without another
 //! focus or registration event; those events skip the backoff. The optional
 //! engine name comes from the desktop, never from keys or preedit.
@@ -357,6 +357,7 @@ struct Session {
 }
 
 /// The X transport of a session: client messages and window properties.
+#[cfg_attr(test, derive(Default))]
 struct Link {
 	/// Our window the server writes to.
 	client:   Window,
@@ -398,6 +399,7 @@ struct Attrs {
 }
 
 /// A window's input context.
+#[cfg_attr(test, derive(Default))]
 struct Context {
 	/// The window (`0` once closed while its context was being made).
 	window:      Window,
@@ -453,6 +455,12 @@ struct Sent {
 	time:    u32,
 	/// The core state (modifiers, layout) it was pressed with.
 	state:   u16,
+}
+
+#[derive(Debug)]
+enum NotForwarded {
+	Local(Sent),
+	Overflow(Sent),
 }
 
 /// What a message from the server does to a window, run once the state is
@@ -720,11 +728,10 @@ impl Ime {
 					close(x, &mut state, true, &mut actions);
 				} else if let Some(session) = &mut state.session {
 					if session.probe.is_some() {
-						let skip = session.sent.len() - session.unanswered;
-						let keys = session.sent.split_off(skip);
+						let keys = session.take_unanswered(None);
 						state.failed(Failure::Unanswered, at);
 						close(x, &mut state, true, &mut actions);
-						actions.extend(keys.into_iter().map(Action::Key));
+						actions.extend(keys);
 					} else if let Some(ic) = session
 						.contexts
 						.iter()
@@ -913,9 +920,22 @@ impl Ime {
 			}
 			return true;
 		}
-		session
-			.forward(x, WaitingKey { event: event(), repeat })
-			.is_ok()
+		match session.forward(x, WaitingKey { event: event(), repeat }) {
+			Ok(()) => true,
+			Err(NotForwarded::Local(_)) => false,
+			Err(NotForwarded::Overflow(extra)) => {
+				// Don't send the overflow event or dispatch it outside the
+				// focus-guarded replay of the keys that precede it.
+				let keys = session.take_unanswered(Some(extra));
+				let mut actions = Vec::new();
+				state.failed(Failure::Unanswered, now());
+				close(x, &mut state, true, &mut actions);
+				actions.extend(keys);
+				drop(state);
+				self.run(x, shared, actions);
+				true
+			},
+		}
 	}
 
 	/// `window` is being destroyed: its input context goes too.
@@ -1546,8 +1566,11 @@ impl Ime {
 				&& session.contexts.iter().any(|c| c.focused)
 			{
 				for key in state.waiting.drain(..) {
-					if let Err(local) = session.forward(x, key) {
-						actions.push(Action::Key(local));
+					match session.forward(x, key) {
+						Ok(()) => {},
+						Err(NotForwarded::Local(local)) => actions.push(Action::Key(local)),
+						// This reply reset the counter and at most SENT keys waited.
+						Err(NotForwarded::Overflow(_)) => unreachable!(),
 					}
 				}
 			}
@@ -1650,18 +1673,15 @@ impl Session {
 		self.probe.or_else(|| self.silent.map(|t| t + SILENCE))
 	}
 
-	/// Return keys excluded by the IC's mask for local delivery.
-	fn forward(&mut self, x: &Conn, event: WaitingKey) -> Result<(), Sent> {
-		let key = event.key();
-		let bit = if key.down { KEY_PRESS } else { KEY_RELEASE };
-		let Some((id, sync)) = self
-			.contexts
-			.iter()
-			.find(|c| c.window == key.window && c.focused && c.forward & bit != 0)
-			.and_then(|c| Some((c.id?, c.sync & bit != 0)))
-		else {
-			return Err(key);
-		};
+	fn take_unanswered(&mut self, extra: Option<Sent>) -> impl Iterator<Item = Action> + use<> {
+		let mut keys = std::mem::take(&mut self.sent);
+		keys.drain(..keys.len() - self.unanswered);
+		self.answered();
+		keys.into_iter().chain(extra).map(Action::Key)
+	}
+
+	fn forward(&mut self, x: &Conn, event: WaitingKey) -> Result<(), NotForwarded> {
+		let (id, sync) = self.prepare_forward(event.key())?;
 		let wire: [u8; 32] = (&event.event).into();
 		let buf = self.link.start(FORWARD_EVENT);
 		put16(buf, self.im);
@@ -1670,23 +1690,34 @@ impl Session {
 		put16(buf, 0);
 		buf.extend_from_slice(&wire);
 		self.link.send(x);
-		self.remember(key);
 		Ok(())
 	}
 
-	/// Remembers a key sent.
-	fn remember(&mut self, key: Sent) {
+	/// Reserve replay space only for events the focused context wants.
+	fn prepare_forward(&mut self, key: Sent) -> Result<(u16, bool), NotForwarded> {
+		let bit = if key.down { KEY_PRESS } else { KEY_RELEASE };
+		let destination = self
+			.contexts
+			.iter()
+			.find(|c| c.window == key.window && c.focused && c.forward & bit != 0)
+			.and_then(|c| Some((c.id?, c.sync & bit != 0)))
+			.ok_or(NotForwarded::Local(key))?;
+		if self.unanswered == SENT {
+			return Err(NotForwarded::Overflow(key));
+		}
+		// Only answered repeat history can fall off the front.
 		if self.sent.len() == SENT {
 			self.sent.pop_front();
 		}
 		self.sent.push_back(key);
-		self.unanswered = (self.unanswered + 1).min(self.sent.len());
+		self.unanswered += 1;
 		if key.down {
 			self.presses += 1;
 			if self.presses == UNANSWERED {
 				self.silent = Some(now());
 			}
 		}
+		Ok(destination)
 	}
 
 	/// The key in core event `wire` the server returned for context `ic`:
@@ -2572,6 +2603,97 @@ mod tests {
 			},
 			repeat: time % 3 == 1,
 		}
+	}
+
+	fn ready_session(forward: u32) -> Session {
+		Session {
+			stage:      Stage::Ready,
+			owner:      1,
+			link:       Link::default(),
+			im:         1,
+			attrs:      Attrs::default(),
+			style:      STYLES[0],
+			contexts:   vec![Context {
+				window: 7,
+				id: Some(1),
+				focused: true,
+				forward,
+				..Default::default()
+			}],
+			sent:       VecDeque::new(),
+			unanswered: 0,
+			presses:    0,
+			silent:     None,
+			probe:      None,
+		}
+	}
+
+	#[test]
+	fn ready_ic_stall_replays_pairs_and_repeats_once_in_order() {
+		for repeats in [false, true] {
+			let mut session = ready_session(KEY_PRESS | KEY_RELEASE);
+			let key = |time| Sent {
+				down: repeats || time % 2 == 0,
+				repeat: repeats && time != 0,
+				..waiting_key(time).key()
+			};
+			for time in 0..SENT as u32 {
+				session.prepare_forward(key(time)).unwrap();
+			}
+			let Err(NotForwarded::Overflow(extra)) = session.prepare_forward(key(SENT as u32)) else {
+				panic!("sent a key without space for replay");
+			};
+			let mut replay = session.take_unanswered(Some(extra));
+			for time in 0..=SENT as u32 {
+				let Some(Action::Key(got)) = replay.next() else {
+					panic!()
+				};
+				let expected = key(time);
+				assert_eq!((got.time, got.down, got.repeat), (time, expected.down, expected.repeat));
+			}
+			assert!(replay.next().is_none());
+			assert!(session.take_unanswered(None).next().is_none());
+		}
+	}
+
+	#[test]
+	fn ready_ic_mask_and_replies_keep_repeat_history_out_of_replay() {
+		let mut session = ready_session(KEY_PRESS);
+		for time in 0..SENT as u32 {
+			session
+				.prepare_forward(Sent { down: true, ..waiting_key(time).key() })
+				.unwrap();
+		}
+		assert!(matches!(
+			session.prepare_forward(waiting_key(2).key()),
+			Err(NotForwarded::Local(Sent { down: false, .. }))
+		));
+		session.answered();
+		session.prepare_forward(waiting_key(66).key()).unwrap();
+		session.answered();
+		let wire: [u8; 32] = (&waiting_key(1).event).into();
+		assert!(session.returned(1, Some(&wire)).unwrap().repeat);
+		session.prepare_forward(waiting_key(67).key()).unwrap();
+		let mut replay = session.take_unanswered(None);
+		assert!(matches!(replay.next(), Some(Action::Key(Sent { time: 67, .. }))));
+		assert!(replay.next().is_none());
+	}
+
+	#[test]
+	fn ready_ic_full_queue_does_not_cross_fields() {
+		let mut state = State::default();
+		state.set_target(Some((7, [0, 0])), 1);
+		let mut session = ready_session(KEY_PRESS | KEY_RELEASE);
+		for time in 0..SENT as u32 {
+			session.prepare_forward(waiting_key(time).key()).unwrap();
+		}
+		state.session = Some(session);
+		state.set_target(Some((7, [0, 0])), 2);
+		let session = state.session.as_mut().unwrap();
+		session.prepare_forward(waiting_key(99).key()).unwrap();
+		let mut replay = session.take_unanswered(None);
+		assert!(matches!(replay.next(), Some(Action::Key(Sent { time: 99, .. }))));
+		assert!(replay.next().is_none());
 	}
 
 	#[test]

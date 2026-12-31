@@ -299,6 +299,13 @@ impl Keyboard {
 		}
 	}
 
+	/// Does this X11 wire key cancel a drag in the current event state?
+	pub fn is_core_escape(&self, keycode: u8) -> bool {
+		u32::from(keycode)
+			.checked_sub(EVDEV_OFFSET)
+			.is_some_and(|code| self.sym(code) == keysyms::Escape)
+	}
+
 	/// The printable character of `sym`.
 	fn printable(&self, sym: xkb_keysym_t) -> Option<char> {
 		match &self.map {
@@ -306,7 +313,7 @@ impl Keyboard {
 			Map::Us(_) => us::char_of(sym).or_else(|| match sym {
 				0xa0..=0xff => char::from_u32(sym),
 				0x0100_0100..=0x0110_ffff => char::from_u32(sym - 0x0100_0000),
-				_ => None,
+				_ => core::legacy_char(sym),
 			}),
 		}
 	}
@@ -321,6 +328,9 @@ impl Keyboard {
 			return key;
 		}
 		if self.core.is_some() {
+			if (keysyms::F1..=keysyms::F35).contains(&sym) {
+				return Key::F((sym - keysyms::F1 + 1) as u8);
+			}
 			if let Some(ch) = self.printable(sym) {
 				return Key::Char(ch);
 			}
