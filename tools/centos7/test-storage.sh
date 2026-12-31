@@ -187,6 +187,21 @@ chmod 755 ".$profile/tern/config"
 reject "$profile"
 [[ $(stat -c %a ".$profile/tern/config") == 755 ]]
 chmod 700 ".$profile/tern/config"
+# A later parent must still be checked, even with a missing sibling.
+mv ".$profile/tern/browser" ".$profile/tern/browser.saved"
+ln -s /home ".$profile/tern/browser"
+reject "$profile"
+[[ ! -e home/$key ]]
+rmdir ".$profile/tern/data"
+reject "$profile"
+[[ ! -e home/$key && -d ".$profile/tern/data" ]]
+rm ".$profile/tern/browser"
+mv ".$profile/tern/browser.saved" ".$profile/tern/browser"
+chmod 755 ".$profile/tern/logs/$key"
+reject "$profile"
+grep -Fq -- "$profile/tern/logs/$key" capture/log
+chmod 700 ".$profile/tern/logs/$key"
+configured shm
 # Shared NFS group inheritance must survive creation and subsequent launches.
 shared=/tmpdata/group
 mkdir ".$shared"

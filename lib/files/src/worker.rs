@@ -51,10 +51,18 @@ use crate::{
 /// The folders among `listing`'s (`dir`'s entries, `path` on disk) with a
 /// `.git` of their own: one probe per folder git does not ignore.
 fn nested_dirs(path: &Path, dir: &[u8], listing: &Listing) -> Vec<RelPath> {
+	let mut probe = PathBuf::new();
 	listing
 		.iter()
+		.take_while(|e| e.kind.is_dir())
 		.filter(|e| e.kind == Kind::Dir && !e.flags.has(Flags::IGNORED))
-		.filter(|e| join(path, e.name).join(".git").exists())
+		.filter(|e| {
+			probe.clear();
+			probe.push(path);
+			probe.push(&*stencil_os::path::from_bytes(e.name));
+			probe.push(".git");
+			probe.exists()
+		})
 		.map(|e| child_rel(dir, e.name))
 		.collect()
 }
@@ -1025,40 +1033,46 @@ impl Main {
 		}
 		match result {
 			Ok(listing) => {
-				let event = match root.cache.get(&dir) {
-					Some(old) if !asked => {
-						let (added, removed) = old.diff(&listing);
-						(!added.is_empty() || !removed.is_empty()).then(|| Event::Delta {
-							dir: dir.clone(),
-							added,
-							removed,
-						})
-					},
-					_ => Some(Event::Listed { dir: dir.clone(), listing: listing.clone() }),
-				};
-				if let Some(old) = root.cache.get(&dir) {
-					// Folders gone from the listing leave the cache with their
-					// subtrees.
-					let gone: Vec<RelPath> = old
-						.iter()
-						.filter(|e| e.kind.is_dir() && listing.find(e.name, true).is_none())
-						.map(|e| child_rel(&dir, e.name))
-						.collect();
-					for g in gone {
-						root.cache.retain(|d, _| !under(d, &g));
-						root.nested.retain(|d| !under(d, &g));
+				let old = root.cache.get(&dir);
+				// The read may still have discovered a nested checkout or queued
+				// another refresh above. An explicit request always gets a reply.
+				if old == Some(&listing) {
+					if asked {
+						self.emit(Event::Listed { dir, listing });
 					}
+					return;
 				}
-				if !root.cache.contains_key(&dir)
-					&& let Some(watch) = &root.watch
-					&& !watch.recursive()
-				{
-					watch.add(&join(&root.path, &dir));
+				let mut gone = Vec::new();
+				let event = if let Some(old) = old.filter(|_| !asked) {
+					let (added, removed) = old.diff(&listing);
+					// The merge already identified every vanished folder.
+					for (name, is_dir) in &removed {
+						if *is_dir {
+							gone.push(child_rel(&dir, name));
+						}
+					}
+					Event::Delta { dir: dir.clone(), added, removed }
+				} else {
+					if let Some(old) = old {
+						gone.extend(
+							old.iter()
+								.take_while(|e| e.kind.is_dir())
+								.filter(|e| listing.find(e.name, true).is_none())
+								.map(|e| child_rel(&dir, e.name)),
+						);
+					} else if let Some(watch) = &root.watch
+						&& !watch.recursive()
+					{
+						watch.add(&join(&root.path, &dir));
+					}
+					Event::Listed { dir: dir.clone(), listing: listing.clone() }
+				};
+				for g in gone {
+					root.cache.retain(|d, _| !under(d, &g));
+					root.nested.retain(|d| !under(d, &g));
 				}
 				root.cache.insert(dir, listing);
-				if let Some(event) = event {
-					self.emit(event);
-				}
+				self.emit(event);
 			},
 			Err(error) => {
 				root.cache.remove(&dir);
@@ -1553,6 +1567,71 @@ mod tests {
 			}
 			assert!(Instant::now() < end, "timed out");
 			let _ = woke.recv_timeout(Duration::from_millis(50));
+		}
+	}
+
+	#[test]
+	fn identical_relist_still_answers_and_tracks_new_nested_checkouts() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path().canonicalize().unwrap();
+		let (mut main, events) = state();
+		main.open(root.clone(), Opts::default());
+		let session = main.root.as_ref().unwrap().session;
+		let mut listing = Listing::default();
+		listing.push(b"src", Kind::Dir, Flags::default());
+		listing.push(b"src2", Kind::Dir, Flags::default());
+		main.listed(session, Vec::new(), Ok(listing.clone()), Vec::new());
+		while events.try_recv().is_ok() {}
+		std::fs::create_dir_all(root.join("src/.git")).unwrap();
+		let nested = nested_dirs(&root, b"", &listing);
+		main.listed(session, Vec::new(), Ok(listing.clone()), nested);
+		assert!(events.is_empty());
+		let current = main.root.as_ref().unwrap();
+		assert!(current.nested.contains(b"src".as_slice()));
+
+		main.list(Vec::new(), Prio::Visible, true);
+		main.listed(session, Vec::new(), Ok(listing.clone()), Vec::new());
+		assert!(matches!(events.try_recv(), Ok(Event::Listed { listing: l, .. }) if l == listing));
+		assert!(main.root.as_ref().unwrap().nested.is_empty());
+		main.stop();
+	}
+
+	#[test]
+	fn replacing_a_directory_with_a_file_drops_only_its_cached_subtree() {
+		for asked in [false, true] {
+			let dir = tempfile::tempdir().unwrap();
+			let (mut main, events) = state();
+			main.open(dir.path().canonicalize().unwrap(), Opts::default());
+			let session = main.root.as_ref().unwrap().session;
+			let mut old = Listing::default();
+			old.push(b"src", Kind::Dir, Flags::default());
+			old.push(b"src2", Kind::Dir, Flags::default());
+			main.listed(session, Vec::new(), Ok(old), Vec::new());
+			for child in ["src", "src2"] {
+				let nested = format!("{child}/nested").into_bytes();
+				main.listed(session, child.as_bytes().to_vec(), Ok(Listing::default()), vec![nested]);
+			}
+			while events.try_recv().is_ok() {}
+			main.list(Vec::new(), Prio::Visible, asked);
+			let mut new = Listing::default();
+			new.push(b"src2", Kind::Dir, Flags::default());
+			new.push(b"src", Kind::File, Flags::default());
+			main.listed(session, Vec::new(), Ok(new.clone()), Vec::new());
+			match events.try_recv().unwrap() {
+				Event::Listed { listing, .. } if asked => assert_eq!(listing, new),
+				Event::Delta { added, removed, .. } if !asked => {
+					assert_eq!(removed, [(b"src".to_vec(), true)]);
+					assert_eq!(added.get(0).name, b"src");
+					assert_eq!(added.get(0).kind, Kind::File);
+				},
+				_ => panic!("wrong refresh event"),
+			}
+			let root = main.root.as_ref().unwrap();
+			assert!(!root.cache.contains_key(b"src".as_slice()));
+			assert!(root.cache.contains_key(b"src2".as_slice()));
+			assert!(!root.nested.contains(b"src/nested".as_slice()));
+			assert!(root.nested.contains(b"src2/nested".as_slice()));
+			main.stop();
 		}
 	}
 

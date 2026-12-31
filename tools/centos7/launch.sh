@@ -83,20 +83,36 @@ unsafe_storage() {
     exit 1
 }
 
-# Validate each parent before creating children. stat without -L rejects
-# symlinks, including links planted in the sticky shared-memory directory.
-private_dir() {
-    metadata=$(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' -- "$1" 2>/dev/null) || {
-        /usr/bin/mkdir -m 700 -- "$1" 2>/dev/null || :
-        # Check the actual mode, including when a concurrent launcher won.
-        metadata=$(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' -- "$1") || return 1
-    }
-    # A setgid parent passes its group and setgid bit to new directories.
-    case $metadata in
-        "$uid":700:directory|"$uid":2700:directory) ;;
-        *) return 1 ;;
-    esac
-    [ -w "$1" ] && [ -x "$1" ]
+# Batch one level at a time under already validated parents. stat without
+# -L rejects symlinks. Leave private_path set for error reporting.
+private_dirs() {
+    if ! rows=$(LC_ALL=C /usr/bin/stat --printf='%u:%a:%F;' -- "$@" 2>/dev/null); then
+        # First launch: create missing siblings together. Never use partial
+        # stat output: a missing sibling would shift the following rows.
+        if [ -z "$rows" ]; then
+            /usr/bin/mkdir -m 700 -- "$@" 2>/dev/null || :
+        else
+            for private_path do
+                private_dirs "$private_path" || return 1
+            done
+            return 0
+        fi
+    fi
+    for private_path do
+        if [ -n "$rows" ]; then
+            metadata=${rows%%;*}
+            rows=${rows#*;}
+        else
+            # Check what was created, including when a concurrent launcher won.
+            metadata=$(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' -- "$private_path") || return 1
+        fi
+        # A setgid parent passes its group and setgid bit to new directories.
+        case $metadata in
+            "$uid":700:directory|"$uid":2700:directory) ;;
+            *) return 1 ;;
+        esac
+        [ -w "$private_path" ] && [ -x "$private_path" ] || return 1
+    done
 }
 
 if [ "${OMP_CONFIG_ROOT+x}" = x ]; then
@@ -134,16 +150,17 @@ if [ "${OMP_CONFIG_ROOT+x}" = x ]; then
 '*) unsafe_storage "$omp" ;;
     esac
     # Existing OMP directories may be readable by others. Never chmod them.
-    if [ ! -d "$omp" ]; then
+    metadata=$(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' -- "$omp" 2>/dev/null) || {
         (umask 077; /usr/bin/mkdir -p -- "$omp") || unsafe_storage "$omp"
-    fi
-    case $(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' -- "$omp") in
+        metadata=$(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' -- "$omp") || unsafe_storage "$omp"
+    }
+    case $metadata in
         "$uid":7[0145][0145]:directory|"$uid":27[0145][0145]:directory) ;;
         *) unsafe_storage "$omp" ;;
     esac
     [ -w "$omp" ] && [ -x "$omp" ] || unsafe_storage "$omp"
     storage=$omp/tern
-    private_dir "$storage" || unsafe_storage "$storage"
+    private_dirs "$storage" || unsafe_storage "$storage"
     profile=$storage/config
     state=$storage/state
 else
@@ -154,11 +171,9 @@ digest=$(printf '%s\0' "$host" "$machine" "$profile" "$state" | /usr/bin/sha256s
 key=$(printf '%.24s' "$digest")
 
 prepare_fast() {
-    private_dir "$1" || return 1
-    for kind in run cache tmp logs; do
-        private_dir "$1/$kind" || return 1
-        private_dir "$1/$kind/$key" || return 1
-    done
+    private_dirs "$1" || return 1
+    private_dirs "$1/run" "$1/cache" "$1/tmp" "$1/logs" || return 1
+    private_dirs "$1/run/$key" "$1/cache/$key" "$1/tmp/$key" "$1/logs/$key" || return 1
     # A full tmpfs can still create empty files. Force a data page allocation.
     probe=$(/usr/bin/mktemp -- "$1/tmp/$key/.probe.XXXXXXXX" 2>/dev/null) || return 1
     # Some printf implementations report success even when flushing fails.
@@ -170,9 +185,10 @@ prepare_fast() {
 }
 
 if [ "${OMP_CONFIG_ROOT+x}" = x ]; then
-    for dir in config state data hosts "hosts/$key" browser "browser/$key" logs "logs/$key"; do
-        private_dir "$storage/$dir" || unsafe_storage "$storage/$dir"
-    done
+    private_dirs "$profile" "$state" "$storage/data" "$storage/hosts" "$storage/browser" "$storage/logs" ||
+        unsafe_storage "$private_path"
+    private_dirs "$storage/hosts/$key" "$storage/browser/$key" "$storage/logs/$key" ||
+        unsafe_storage "$private_path"
     fast=/dev/shm/tern-$uid
     if [ "$(LC_ALL=C /usr/bin/stat -c '%u:%a:%F' /dev/shm 2>/dev/null)" != '0:1777:directory' ] ||
        ! prepare_fast "$fast"; then

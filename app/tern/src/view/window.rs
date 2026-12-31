@@ -151,6 +151,17 @@ fn draggable(frame: Rect, displays: &[Display]) -> bool {
 		.any(|d| d.shows_window_grip(frame.as_drect(), 1.0))
 }
 
+/// Linux already has the frame's size locally; querying its origin would
+/// cost a round trip on X11. Elsewhere the frame can include window chrome.
+#[cfg(desktop)]
+pub(super) fn frame_size(host: &Host, window: &stencil_platform::Window) -> Size {
+	if cfg!(target_os = "linux") {
+		host.size()
+	} else {
+		window.frame().size()
+	}
+}
+
 /// Whether the window server has already been asked to show the window.
 #[cfg(native)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -193,7 +204,7 @@ fn reopen(app: &mut Tern, host: &mut Host, when: Reopen) {
 		// frame reads the old size until then.
 		let size = place
 			.size
-			.map_or_else(|| window.frame().size(), |size| size.as_size());
+			.map_or_else(|| frame_size(host, &window), |size| size.as_size());
 		let at = DVec2::new(f64::from(x), f64::from(y)).as_vec2();
 		let frame = Rect::from_origin_size(at, size);
 		if draggable(frame, &host.displays()) {

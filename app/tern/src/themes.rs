@@ -280,41 +280,6 @@ pub struct Dirs {
 	pub omp:  Option<Source>,
 }
 
-impl Dirs {
-	/// The theme files under these folders: Tern's `*.css` and `*.json`,
-	/// then omp's `*.json`.
-	fn themes(&self) -> impl Iterator<Item = (String, PathBuf)> {
-		let tern = self
-			.tern
-			.iter()
-			.flat_map(|dir| files(dir, "css").into_iter().chain(files(dir, "json")));
-		let omp = self
-			.omp
-			.iter()
-			.flat_map(|s| files(&s.dir.join("themes"), "json"));
-		tern.chain(omp)
-	}
-}
-
-/// The `<name>.<ext>` files in `dir`, with their names.
-fn files(dir: &Path, ext: &str) -> Vec<(String, PathBuf)> {
-	let Ok(entries) = std::fs::read_dir(dir) else {
-		return Vec::new();
-	};
-	entries
-		.flatten()
-		.filter_map(|entry| {
-			let name = entry.file_name();
-			let name = Path::new(&name);
-			if name.extension().is_none_or(|e| e != ext) {
-				return None;
-			}
-			let stem = name.file_stem()?.to_str()?.to_owned();
-			Some((stem, entry.path()))
-		})
-		.collect()
-}
-
 /// The dark and light theme names omp chooses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Choice {
@@ -519,8 +484,7 @@ impl Themes {
 
 	/// [`Self::load`] from `dirs`.
 	pub fn load_from(dirs: Dirs) -> Self {
-		let stamp = stamp(&dirs);
-		let (list, config) = read(&dirs);
+		let (list, config, stamp) = read(&dirs);
 		Self {
 			list,
 			omp: config.unwrap_or_default(),
@@ -579,8 +543,8 @@ impl Themes {
 			return;
 		}
 		self.dirs.omp = omp;
-		self.stamp = stamp(&self.dirs);
-		let (list, config) = read(&self.dirs);
+		let (list, config, stamp) = read(&self.dirs);
+		self.stamp = stamp;
 		self.list = list;
 		self.omp = config.unwrap_or_default();
 		self.generation += 1;
@@ -636,8 +600,8 @@ impl Themes {
 	/// theme just written (an import) is listed at once, before the worker
 	/// sees its file settle.
 	pub fn reload(&mut self) -> bool {
-		self.stamp = stamp(&self.dirs);
-		let (list, config) = read(&self.dirs);
+		let (list, config, stamp) = read(&self.dirs);
+		self.stamp = stamp;
 		let mut changed = list != self.list;
 		self.list = list;
 		if let Some(config) = config
@@ -744,20 +708,30 @@ impl<'a> IntoIterator for &'a Themes {
 /// unreadable ones are left out. A user theme whose theme a built-in also
 /// has a look of for its appearance (a light `paper.css` and the built-in
 /// `light-paper`) takes that look's place ([`shadow`]).
-fn read(dirs: &Dirs) -> (Vec<Theme>, Option<Choice>) {
+fn read(dirs: &Dirs) -> (Vec<Theme>, Option<Choice>, Stamp) {
 	let _span = tracing::debug_span!("themes_load", dirs = ?dirs).entered();
 	let mut list = BUILTIN.clone();
 	let mut sheets: Vec<(String, PathBuf, css::Sheet)> = Vec::new();
-	for (name, path) in dirs.themes() {
-		let taken = |list: &[Theme]| list.iter().any(|t| t.name == name);
-		if taken(&list) || sheets.iter().any(|(n, ..)| *n == name) {
+	// Load and watch the same snapshot. Resolve CSS before JSON, and Tern
+	// before omp, before sorting by path for the watcher.
+	let files = scan(dirs);
+	let paths = |ext: &'static str| {
+		files.iter().filter_map(move |(path, ..)| {
+			if path.extension()? != ext {
+				return None;
+			}
+			Some((path.file_stem()?.to_str()?, path))
+		})
+	};
+	for (name, path) in paths("css").chain(paths("json")) {
+		if list.iter().any(|t| t.name == name) || sheets.iter().any(|(n, ..)| n == name) {
 			continue;
 		}
 		if path.extension().is_some_and(|e| e == "css") {
-			sheets.extend(read_sheet(&path).map(|sheet| (name, path, sheet)));
+			sheets.extend(read_sheet(path).map(|sheet| (name.to_owned(), path.clone(), sheet)));
 			continue;
 		}
-		let Some(json) = std::fs::read(&path)
+		let Some(json) = std::fs::read(path)
 			.inspect_err(|error| {
 				tracing::warn!(path = %path.display(), error = %error, "cannot read theme");
 			})
@@ -778,7 +752,7 @@ fn read(dirs: &Dirs) -> (Vec<Theme>, Option<Choice>) {
 			continue;
 		};
 		let (dark, variant) = derive(&json);
-		list.push(Theme::new(name, dark, variant, Some(path), None));
+		list.push(Theme::new(name.to_owned(), dark, variant, Some(path.clone()), None));
 	}
 	layer(&mut list, sheets);
 	shadow(&mut list);
@@ -789,7 +763,7 @@ fn read(dirs: &Dirs) -> (Vec<Theme>, Option<Choice>) {
 		.flat_map(|source| CONFIGS.iter().map(|name| source.dir.join(name)))
 		.find_map(|path| std::fs::read_to_string(path).ok())
 		.map_or_else(|| Some(Choice::default()), |text| choice(&text, &list));
-	(list, config)
+	(list, config, sorted_stamp(files))
 }
 
 /// CSS theme file `path`, parsed; `None` (and a warning) when it cannot be
@@ -1096,7 +1070,7 @@ impl Watcher {
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			let now = if rescan {
 				all_live = sync_folders(&mut folders, watch.as_ref(), &pending, &signal);
-				stamp(dirs)
+				sorted_stamp(scan(dirs))
 			} else {
 				let mut updated = last.clone();
 				for path in &changed_files {
@@ -1107,16 +1081,17 @@ impl Watcher {
 						updated[idx].2 = len;
 					} else {
 						all_live = sync_folders(&mut folders, watch.as_ref(), &pending, &signal);
-						updated = stamp(dirs);
+						updated = sorted_stamp(scan(dirs));
 						break;
 					}
 				}
 				updated
 			};
 			#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-			let now = stamp(dirs);
+			let now = sorted_stamp(scan(dirs));
+			let stamp_changed = now != last;
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-			if let Some(watch) = &watch {
+			if stamp_changed && let Some(watch) = &watch {
 				for (path, ..) in &now {
 					if last.binary_search_by(|entry| entry.0.cmp(path)).is_err() {
 						watch.add(path);
@@ -1133,7 +1108,7 @@ impl Watcher {
 			#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 			let file_event = false;
 			let at = Instant::now();
-			if file_event || now != last {
+			if file_event || stamp_changed {
 				changed.store(false, Ordering::Relaxed);
 				settle = Some(at + WATCH);
 			} else if settle.is_some_and(|due| at >= due) {
@@ -1174,16 +1149,17 @@ fn meta_stamp(meta: Option<&std::fs::Metadata>) -> (Option<SystemTime>, u64) {
 	(modified, len)
 }
 
-/// Appends `(path, modified, len)` for each `<name>.<ext>` entry in `dir`,
-/// reading `DirEntry::metadata()` directly unless the entry is a symlink.
-fn scan_dir(dir: &Path, ext: &str, out: &mut Stamp) {
+/// Read JSON themes and, in Tern's folder only, CSS themes in the same pass.
+fn scan_dir(dir: &Path, include_css: bool, out: &mut Stamp) {
 	let Ok(entries) = std::fs::read_dir(dir) else {
 		return;
 	};
 	for entry in entries.flatten() {
 		let name = entry.file_name();
 		let name = Path::new(&name);
-		if name.extension().is_none_or(|e| e != ext)
+		if !name
+			.extension()
+			.is_some_and(|e| e == "json" || (include_css && e == "css"))
 			|| name.file_stem().and_then(|s| s.to_str()).is_none()
 		{
 			continue;
@@ -1198,10 +1174,12 @@ fn scan_dir(dir: &Path, ext: &str, out: &mut Stamp) {
 	}
 }
 
-/// The files under `dirs` as they are now: omp's settings files and the
-/// theme files ([`Dirs::themes`]).
-fn stamp(dirs: &Dirs) -> Stamp {
+/// Keep discovery order within each folder and Tern's themes ahead of omp's.
+fn scan(dirs: &Dirs) -> Stamp {
 	let mut files = Stamp::new();
+	if let Some(dir) = &dirs.tern {
+		scan_dir(dir, true, &mut files);
+	}
 	if let Some(source) = &dirs.omp {
 		for name in CONFIGS {
 			let path = source.dir.join(name);
@@ -1209,12 +1187,12 @@ fn stamp(dirs: &Dirs) -> Stamp {
 			let (modified, len) = meta_stamp(meta.as_ref());
 			files.push((path, modified, len));
 		}
-		scan_dir(&source.dir.join("themes"), "json", &mut files);
+		scan_dir(&source.dir.join("themes"), false, &mut files);
 	}
-	if let Some(dir) = &dirs.tern {
-		scan_dir(dir, "css", &mut files);
-		scan_dir(dir, "json", &mut files);
-	}
+	files
+}
+
+fn sorted_stamp(mut files: Stamp) -> Stamp {
 	files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 	files
 }
@@ -2421,6 +2399,40 @@ mod tests {
 		assert_eq!(path("mine"), Some(tern.join("mine.css")));
 		assert_eq!(themes.iter().filter(|t| t.name == "mine").count(), 1);
 		assert_eq!(chosen(&themes, false), "mine");
+	}
+
+	#[test]
+	fn removing_a_theme_reveals_the_next_format_then_the_omp_copy() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let tern = dir.path().join("z-tern");
+		let agent = dir.path().join("themes");
+		std::fs::create_dir(&tern).expect("tern dir");
+		std::fs::create_dir(&agent).expect("omp dir");
+		let json = r##"{"colors":{"accent":"#ff8800"},"export":{"pageBg":"#101010"}}"##;
+		let css = ":root { color-scheme: light }";
+		let local = tern.join("mine.json");
+		let sheet = tern.join("mine.css");
+		let remote = agent.join("mine.json");
+		std::fs::write(&remote, json).expect("omp json");
+		std::fs::write(agent.join("ignored.css"), css).expect("omp css");
+		std::fs::write(&local, json).expect("tern json");
+		std::fs::write(&sheet, css).expect("tern css");
+		let mut themes = Themes::load_from(Dirs { tern: Some(tern), ..omp(dir.path()) });
+		let selected = |themes: &Themes| {
+			themes
+				.get(look(themes, "mine").expect("mine"))
+				.expect("theme")
+				.path
+				.clone()
+		};
+		assert_eq!(look(&themes, "ignored"), None);
+		assert_eq!(selected(&themes), Some(sheet.clone()));
+		std::fs::remove_file(sheet).expect("remove css");
+		assert!(themes.reload());
+		assert_eq!(selected(&themes), Some(local.clone()));
+		std::fs::remove_file(local).expect("remove tern json");
+		assert!(themes.reload());
+		assert_eq!(selected(&themes), Some(remote));
 	}
 
 	#[test]

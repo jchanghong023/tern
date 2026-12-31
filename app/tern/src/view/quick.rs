@@ -449,7 +449,7 @@ fn hide(app: &mut Tern, host: &mut Host) {
 fn settle_hidden(app: &mut Tern, host: &mut Host) {
 	let window = host.window();
 	if app.session.settings.quick_style == QuickStyle::Drop && window.is_visible() {
-		let size = window.frame().size();
+		let size = super::window::frame_size(host, &window);
 		let q = quick_mut(app);
 		if q.frame.map(|f| f.size()) != Some(size) {
 			q.size = Some(size);

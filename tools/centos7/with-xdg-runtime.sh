@@ -7,15 +7,23 @@ fi
 
 # glibc's locale can print the C charmap and exit successfully on a missing
 # locale. A diagnostic alongside the charmap is not a successful probe.
+# Multiple categories often share one locale. Cache only the last probe,
+# including a failed one, for this invocation of ensure_utf8.
 probe_locale() {
-    charmap=$(/usr/bin/env LC_ALL="$1" /usr/bin/locale charmap 2>&1) || return 1
+    if [ "$1" = "$last_locale" ]; then
+        [ -n "$charmap" ]
+        return
+    fi
+    last_locale=$1
+    charmap=$(/usr/bin/env LC_ALL="$1" /usr/bin/locale charmap 2>&1) || charmap=
     case $charmap in
         ''|*'
-'*) return 1 ;;
+'*) charmap=; return 1 ;;
     esac
 }
 
 ensure_utf8() {
+    last_locale=
     ctype=${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}
     categories='COLLATE NUMERIC TIME MONETARY MESSAGES PAPER NAME ADDRESS
                 TELEPHONE MEASUREMENT IDENTIFICATION'
