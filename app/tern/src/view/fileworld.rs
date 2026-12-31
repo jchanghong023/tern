@@ -682,10 +682,10 @@ impl File {
 			},
 			// Nothing to wait for passes vacuously: a golden whose block never
 			// opened must fail here, not shoot the wrong screen.
-			Self::Wait | Self::Loaded if waited(app).is_empty() => {
+			Self::Wait | Self::Loaded if waited(app).is_empty() && !file::looking_up(app) => {
 				return Err(fail(String::from("file wait: no file block in the current tab")));
 			},
-			Self::Wait => return Ok(loaded),
+			Self::Wait => return Ok(Settle::Await { on: shown, then: SETTLED_MS }),
 			Self::Loaded => return Ok(Settle::Until { done: all_loaded, then: 0.0 }),
 			Self::Saved => return Ok(Settle::Await { on: saves, then: SETTLED_MS }),
 			Self::PeekLoaded if !super::quicklook::is_open(app) => {
@@ -1044,6 +1044,9 @@ fn waited(app: &Tern) -> Vec<u64> {
 /// highlight: background work, or the app's clock while every unsettled
 /// block waits on a debounce after edits ([`file::clock_due`]).
 fn settled(app: &Tern) -> Awaiting {
+	if file::looking_up(app) {
+		return Awaiting::Work;
+	}
 	let mut awaiting = Awaiting::Nothing;
 	for id in waited(app) {
 		if file::settled(app, id) {
@@ -1057,6 +1060,16 @@ fn settled(app: &Tern) -> Awaiting {
 	awaiting
 }
 
+/// What `file wait` still waits for: a followed link's block to open, then
+/// what [`settled`] waits for. A link that opened none times out.
+fn shown(app: &Tern) -> Awaiting {
+	if waited(app).is_empty() {
+		Awaiting::Work
+	} else {
+		settled(app)
+	}
+}
+
 /// What `file wait saved` still waits for: a save under way (the hub answers
 /// in real time), then an auto-save delay (the app's clock).
 fn saves(app: &Tern) -> Awaiting {
@@ -1067,11 +1080,15 @@ fn saves(app: &Tern) -> Awaiting {
 	}
 }
 
-/// Whether every file block of the current tab loaded (or failed).
+/// Whether every file block of the current tab, a followed link's to come
+/// included, loaded (or failed). A link that opened none times out.
 fn all_loaded(app: &Tern) -> bool {
-	waited(app).into_iter().all(|id| {
-		file::load(app, id).is_some_and(|l| !matches!(l, Load::Opening | Load::Loading { .. }))
-	})
+	let blocks = waited(app);
+	!file::looking_up(app)
+		&& !blocks.is_empty()
+		&& blocks.into_iter().all(|id| {
+			file::load(app, id).is_some_and(|l| !matches!(l, Load::Opening | Load::Loading { .. }))
+		})
 }
 
 /// The path block `id` shows.

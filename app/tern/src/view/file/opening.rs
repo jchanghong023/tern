@@ -11,6 +11,9 @@ use super::*;
 /// drop, a link, the system, `tern open`, a menu): the plugins'
 /// `tern.route.open` handlers decide first (a plugin block, a URL, another
 /// path, or nothing more), else [`open`].
+///
+/// The disk finds the file's identity before this returns. A followed link,
+/// whose caller can wait for the block, opens with [`open_linked`].
 pub fn open_from(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Opened {
 	open.file.path = resolve(app, &open.file);
 	match route_open(app, open, origin, |_, _| true) {
@@ -20,6 +23,39 @@ pub fn open_from(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Ope
 				open.file.path = resolve(app, &open.file);
 			}
 			open_resolved(app, open, pages).into()
+		},
+	}
+}
+
+/// [`open_from`] for a followed link: its file is looked up off the window's
+/// thread ([`look_up`]), and `then` hears what became of it.
+pub(in crate::view) fn open_linked(
+	app: &mut Tern,
+	open: Open,
+	then: impl FnOnce(&mut Tern, Opened) + 'static,
+) {
+	look_up(app, open.file.clone(), move |app, file, _| {
+		open_found(app, Open { file, ..open }, then);
+	});
+}
+
+/// Opens a followed link without blocking on a plugin's redirected path.
+pub(in crate::view) fn open_found(
+	app: &mut Tern,
+	open: Open,
+	then: impl FnOnce(&mut Tern, Opened) + 'static,
+) {
+	match route_open(app, open, plugins::Origin::Link, |_, _| true) {
+		RoutedOpen::Done(opened) => then(app, opened),
+		RoutedOpen::File(open, pages, false) => {
+			let opened = open_resolved(app, open, pages).into();
+			then(app, opened);
+		},
+		RoutedOpen::File(open, pages, true) => {
+			look_up(app, open.file.clone(), move |app, file, _| {
+				let opened = open_resolved(app, Open { file, ..open }, pages).into();
+				then(app, opened);
+			})
 		},
 	}
 }
@@ -97,11 +133,6 @@ pub(in crate::view) fn route_open(
 	RoutedOpen::File(open, pages, redirected)
 }
 
-/// A link whose plugin route was already tried.
-pub(in crate::view) fn open_link(app: &mut Tern, open: Open) -> Option<u64> {
-	open_with_policy(app, open, true)
-}
-
 /// The `how` name (`req.how` of `tern.route.open`) of `how`.
 pub(super) const fn how_name(how: Where) -> &'static str {
 	match how {
@@ -121,8 +152,9 @@ pub(super) const fn how_name(how: Where) -> &'static str {
 /// Opens `open.file` per `open.how`; returns the block showing it (`None`
 /// when its host is not attached, or it is a directory, which the file
 /// tree shows instead).
-pub fn open(app: &mut Tern, open: Open) -> Option<u64> {
-	open_with_policy(app, open, false)
+pub fn open(app: &mut Tern, mut open: Open) -> Option<u64> {
+	open.file.path = resolve(app, &open.file);
+	open_resolved(app, open, false)
 }
 
 /// An open of this machine's file asked for while its daemon could still
@@ -147,11 +179,8 @@ pub fn open_held(app: &mut Tern) {
 	}
 }
 
-fn open_with_policy(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
-	open.file.path = resolve(app, &open.file);
-	open_resolved(app, open, pages)
-}
-
+/// [`open`] of a file already identified ([`resolve`], [`look_up`]), the
+/// plugins not asked; with `pages` a local HTML file opens as a page.
 pub(in crate::view) fn open_resolved(app: &mut Tern, open: Open, pages: bool) -> Option<u64> {
 	open_resolved_at(app, open, pages, None)
 }

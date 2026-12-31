@@ -229,18 +229,25 @@ use super::*;
 /// middle of ([`SURFACE_CHUNKS_LEVEL`]).
 /// 104: ambiguous: upstream added GitHub lookup, this fork dropped Files
 /// Git status events. Neither operation is safe to assume at this level.
-/// 105: both status-free Files browsing ([`FILES_BROWSE_LEVEL`]) and
-/// repository lookup (`daemon::git::GitRequest::GitHub`, [`GITHUB_REPO_LEVEL`]).
+/// 105: both variants support GitHub lookup ([`GITHUB_REPO_LEVEL`]), but
+/// only upstream supports remotes and only this fork has status-free Files.
+/// 106: both status-free Files browsing ([`FILES_BROWSE_LEVEL`]) and
+/// checkout remotes (`daemon::git::GitRequest::Remotes`,
+/// [`GIT_REMOTES_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior. Peers of different levels still serve each other
 /// (see `proto/daemon.proto`); individual operations may require a newer peer.
-pub const VERSION: u32 = 105;
+pub const VERSION: u32 = 106;
+
+/// The first unambiguous level supporting checkout remotes.
+/// An older daemon may drop the ask unanswered, so windows send it none.
+pub const GIT_REMOTES_LEVEL: u32 = 106;
 
 /// The first unambiguous level with status-free Files browsing.
 /// Root discovery is unchanged, but opening a tree requires both peers to
 /// support browsing without a status stream.
-pub const FILES_BROWSE_LEVEL: u32 = 105;
+pub const FILES_BROWSE_LEVEL: u32 = 106;
 
 /// The first level guaranteed to name the github.com repository of a
 /// directory's checkout (`daemon::git::GitRequest::GitHub`).
