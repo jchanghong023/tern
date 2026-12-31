@@ -1485,7 +1485,21 @@ fn restart(json: bool) -> Result<ExitCode, Fail> {
 			stencil_i18n::tr!("daemon.cli.no_directory_s_socket",).into_owned(),
 		)
 	})?;
-	let (client, welcome) = match Client::connect_as(&socket, ClientKind::Cli, "") {
+	let connect = |socket: &Path| Client::connect_as(socket, ClientKind::Cli, "");
+	let connected = connect(&socket);
+	#[cfg(target_os = "linux")]
+	let (socket, connected) = if connected.as_ref().is_err_and(|error| {
+		matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+	}) && crate::centos7::bin().is_some()
+		&& let Some(other) = std::env::var_os("TERN_CENTOS7_ALT_SOCKET")
+	{
+		let other = std::path::PathBuf::from(other);
+		let connected = connect(&other);
+		(other, connected)
+	} else {
+		(socket, connected)
+	};
+	let (client, welcome) = match connected {
 		Ok(connected) => connected,
 		Err(error)
 			if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) =>
@@ -1507,6 +1521,8 @@ fn restart(json: bool) -> Result<ExitCode, Fail> {
 	}
 	// An older daemon answers at once, with how many windows it told.
 	let counts = welcome.version >= wire::RELAUNCHED_LEVEL;
+	#[cfg(target_os = "linux")]
+	let _target = crate::centos7::pin_restart()?;
 	let Restarted { windows, failed, kept } = client.restart()?;
 	if kept.is_none() {
 		reconnect(&socket)?;

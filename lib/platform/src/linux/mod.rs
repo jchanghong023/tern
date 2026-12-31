@@ -63,15 +63,32 @@ mod web;
 mod window;
 mod x11;
 
-use std::{ffi::c_void, num::NonZeroU32, ptr::NonNull, sync::OnceLock};
+use std::{ffi::c_void, num::NonZeroU32, path::PathBuf, ptr::NonNull, sync::OnceLock};
 
 pub(crate) use host::QueuedCommand;
 pub use host::{Host, Proxy, Window};
 pub use wayland::on_presentation_error;
 pub(crate) use window::MULTI_CLICK;
-pub use x11::{Centos7Mode, XimState, XimStatus};
+pub use x11::{XimState, XimStatus};
 
 use crate::{App, HostError, WindowOptions};
+
+/// Stable public entry point for desktop files and login agents when the
+/// running binary lives inside a versioned private runtime.
+static LAUNCHER: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set the public entry point before registering desktop or login actions.
+pub fn set_launcher_path(path: PathBuf) {
+	let _ = LAUNCHER.set(path);
+}
+
+/// Program desktop shortcuts and login agents should run.
+///
+/// # Errors
+/// The OS cannot locate the executable and no launcher was configured.
+pub fn launcher_path() -> std::io::Result<PathBuf> {
+	LAUNCHER.get().cloned().map_or_else(std::env::current_exe, Ok)
+}
 
 /// The display server the process's windows are on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

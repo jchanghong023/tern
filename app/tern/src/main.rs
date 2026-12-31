@@ -127,6 +127,11 @@ static TAG_MIMALLOC_MEMORY: extern "C" fn() = {
 /// `tern sandbox` holds a pane to its tab's limits
 /// ([`tern::sandbox`]); everything else is the app's command line.
 fn main() -> ExitCode {
+	#[cfg(target_os = "linux")]
+	// SAFETY: no other thread runs yet.
+	unsafe {
+		tern::centos7::prepare_runtime();
+	}
 	let command = std::env::args().nth(1);
 	// An extension owns this process and its inherited pipes. Never detach
 	// it, hand its arguments to another Tern, or start a daemon or pane.
@@ -197,7 +202,13 @@ fn main() -> ExitCode {
 	// tell it is not a prompt (`TERN_ENV_CAPTURE`).
 	stencil_login::env::configure(stencil_login::env::App {
 		kept:    &[tern::settings::CONFIG_DIR_ENV, tern::daemon::SOCKET_ENV],
-		own_bin: true,
+		own_bin: {
+			#[cfg(target_os = "linux")]
+			let packaged = tern::centos7::bin().is_some();
+			#[cfg(not(target_os = "linux"))]
+			let packaged = false;
+			!packaged
+		},
 		capture: Some(tern::settings::ENV_CAPTURE_ENV),
 	});
 	// Git blocks and pane headers run the first `git` that works, the login

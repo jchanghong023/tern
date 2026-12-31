@@ -40,7 +40,7 @@ use x11rb::{
 	wrapper::ConnectionExt as _,
 };
 
-use super::{Centos7Mode, Conn, pacing::Pacing, raw};
+use super::{CENTOS7_CORE, Conn, pacing::Pacing, raw};
 use crate::{
 	Backdrop, Chrome, Cursor, DRect, DSize, DVec2, Decorations, Event, KeepAwake, Key, Level,
 	WindowOptions, app_identity,
@@ -348,7 +348,7 @@ impl Toplevel {
 			origin: Cell::new((0, 0)),
 			last_frame: Cell::new(f64::NEG_INFINITY),
 			period: Cell::new(1.0 / 60.0),
-			pacing: Pacing::new(Centos7Mode::current()),
+			pacing: CENTOS7_CORE.then(Pacing::new),
 			counter,
 			sync_asked: Cell::new(None),
 			sync_pending: Cell::new(None),

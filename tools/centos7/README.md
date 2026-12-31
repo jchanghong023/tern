@@ -14,28 +14,39 @@ From `tools/centos7`, use `just package-centos7`. Both run from the repository r
 
 The first run needs network access for missing Ubuntu packages, build inputs and Cargo dependencies. If Ubuntu packages are missing, setup installs them when run as root; as a regular user it prints the apt command to run before retrying. `mesa.sh` builds the patched Lavapipe driver from pinned Mesa 25.0.5 source. It uses Ninja from setup and automatically caches missing host build tools such as Meson and Python Mako without installing them system-wide. Reruns reuse the compatibility cache (`$HOME/centos7-compat/tern-cache` by default; set `CENTOS7_CACHE` to override) and Cargo's build cache. Runs sharing a checkout or compatibility cache take turns.
 
-Changes to `mesa-no-present.patch` invalidate the cached Mesa build automatically; there is no need to clear the compatibility cache. The archive records the patch digest in `provenance/mesa/mesa.provenance`.
+Changes to `mesa-no-present.patch` invalidate the cached Mesa build automatically. The embedded runtime records the patch digest in `provenance/mesa/mesa.provenance`.
 
-The recipe writes `dist/tern-<version>-centos7-x86_64.tar.gz` and its `.tar.gz.sha256` sidecar. The archive has a single top-level directory named `tern-<version>-centos7-x86_64`. The `centos7` name and paths remain unchanged. The package check uses the CentOS 7 sysroot and enforces a GLIBC 2.17 ceiling; it is not a runtime compatibility check.
+The recipe publishes **`dist/tern`** and prints its SHA-256. There is no archive or sidecar to copy. The package check audits both the launcher and Tern against the CentOS 7 sysroot with a GLIBC 2.17 ceiling; it is not a runtime compatibility check.
 
-## Run offline from csh or tcsh
+## Run and upgrade offline
 
-On CentOS 7.9 x86_64, use an ordinary account with a working X11 `DISPLAY` and the host's `tcsh` package (`/bin/csh` and `/bin/tcsh`) already available. Running the archive requires no root, SSH, network downloads or system installation. Copy both files to the same directory and substitute the version from your archive:
+Copy just `tern` to CentOS 7.9 x86_64. Use an ordinary account with an X11 `DISPLAY`, the host's `tcsh` package, `/proc` and standard CentOS tools (`sh`, coreutils, `flock`, `tar`, `gzip`). No root, FUSE, network access or system installation is needed.
 
 ```csh
-set bundle = tern-1.0.7-centos7-x86_64
-sha256sum -c "${bundle}.tar.gz.sha256" && \
-    tar -xzf "${bundle}.tar.gz" && \
-    ./${bundle}/run.csh
+chmod +x ./tern
+./tern
 ```
 
-The bundle loads private libraries and uses Mesa Lavapipe for CPU rendering. It uses the host's glibc and X11 display; it does not install system libraries. This is an unofficial build and does not auto-update.
+**Upgrade while Tern is running.** Replace the executable at the same path, then run `tern restart` from a Tern terminal or any shell that has it on `PATH` (otherwise `./tern restart`). The command prepares the new build before restarting the session daemon in place and reopening the graphical windows. Terminal programs keep running. No manual extraction, shutdown or migration is needed.
+
+For example, copy the new executable alongside the old one as `tern.new`:
+
+```csh
+mv -f tern.new tern
+./tern restart
+```
+
+Overwriting the file directly or deleting it and copying a new executable into its place also works. Wait for the copy to finish before running the command. Renaming is preferable on a shared drive because other launches never see a partial file. Keep the execute permission. The old directory-based releases do not know the new installation path; use the single-file executable from the first launch for this upgrade flow.
+
+The first launch of each distinct build verifies and expands its embedded runtime automatically. Subsequent launches reuse it, including when the executable is moved or renamed. The cache is `$OMP_CONFIG_ROOT/tern/bundles/` when configured, otherwise `${XDG_CACHE_HOME:-$HOME/.cache}/tern-centos7/`. It needs space and permission to execute programs. Different builds use separate directories, even with the same version number. Old runtimes are retained because another host or daemon may still use them. If space is needed, remove only unused runtime directories after stopping all processes that use them. The next launch recreates a missing runtime.
+
+The bundle loads private libraries and uses Mesa Lavapipe for CPU rendering. It uses the host's glibc and X11 display; it does not install system libraries.
 
 The private `libxkbcommon` and `libxkbcommon-x11` 1.13.1 read the server's keyboard layout in batches, reducing waits on remote displays at startup and when the keyboard changes. No system upgrade is needed. The X11 compose and locale tables still come from the pinned CentOS 7 `libX11-common-1.6.7-5.el7_9.noarch.rpm`. Shared Compose rules use `%S` to resolve inside the bundle, not under the host's `/usr/share/X11/locale`; language-specific rules are preserved. The bundle aliases `C.utf8` to `en_US.UTF-8` so Compose and dead keys work with `LANG=C.utf8`. Library and RPM notices are under `licenses/driver/` and `licenses/centos7/`; the DejaVu fallback font is listed in `provenance/noarch-data.tsv`.
 
 ### Small home quotas and shared NFS storage
 
-If OMP already uses `OMP_CONFIG_ROOT`, use the same login shell to start `run.csh`, `run-fast.csh` or `run-safe.csh`. Otherwise set it in `~/.cshrc` and start a new shell. Choose your own writable, persistent NFS directory, not a shared team directory:
+If OMP already uses `OMP_CONFIG_ROOT`, use the same login shell to start `./tern`. Otherwise set it in `~/.cshrc` and start a new shell. Choose your own writable, persistent NFS directory, not a shared team directory:
 
 ```tcsh
 setenv OMP_CONFIG_ROOT "/tmpdata/your-account/omp-data"
@@ -49,6 +60,7 @@ No other Tern variable is needed. Leave `OMP_OFFLINE` as configured for OMP. Use
 | `hosts/<key>/` | Sessions, window layout, scrollback, plugin data and the session lock for this host and profile |
 | `browser/<key>/` | Browser profiles and website logins |
 | `plugins/` | Shared plugin installations |
+| `bundles/<digest>/` | Reusable application files for each build. Use storage that allows execution |
 | `runtime/<key>/` | Managed tools for this host only. Use storage that allows execution |
 | `logs/<key>/` | Errors and crash reports, even when regular logs cannot open |
 
@@ -58,59 +70,43 @@ These paths apply to Tern, not commands you run in a terminal. Your shell still 
 
 ### Without OMP_CONFIG_ROOT
 
-The launchers share settings but keep sessions, scrollback and window state separate by host and profile. The default daemon socket and lock live in a private `/dev/shm/tern-UID-…` directory, not on the shared drive. The matching `hosts/tern-UID-…` directory under `${XDG_STATE_HOME:-$HOME/.local/state}/tern` (or `TERN_CONFIG_DIR` when set) persists across reboots. Keep the hostname and machine ID stable. Set `TERN_DAEMON_SOCKET` only to deliberately select another socket.
+Tern shares settings but keeps sessions, scrollback and window state separate by host and profile. The default daemon socket and lock live in a private `/dev/shm/tern-UID-…` directory, not on the shared drive. The matching `hosts/tern-UID-…` directory under `${XDG_STATE_HOME:-$HOME/.local/state}/tern` (or `TERN_CONFIG_DIR` when set) persists across reboots. Keep the hostname and machine ID stable. Set `TERN_DAEMON_SOCKET` only to deliberately select another socket.
 
-**Upgrading from an older bundle:** the first launch starts a separate session. Existing snapshots are not deleted or imported automatically because they may belong to a different host. Save work and quit the old GUI normally first. To reopen old sessions, use the previous bundle on the original host; do not run it concurrently from another host sharing that home. Do not copy live sockets or locks.
+**Only for legacy builds that predate host-specific sessions:** the first launch starts a separate session. Existing snapshots are not deleted or imported automatically because they may belong to a different host. To reopen those sessions, use the previous build on the original host. Do not copy live sockets or locks.
 
 ### Chinese text and Windows clipboard
 
-The archive includes Noto Sans CJK Regular for Chinese fallback, with its license in `licenses/fonts-noto-cjk/`. The launchers look for an installed UTF-8 character locale when the requested UTF-8 locale is missing or the session uses C, POSIX or a legacy Chinese encoding. They do not convert existing files. With `XMODIFIERS` unset, Tern looks for a running IBus XIM service; a configured input method or `@im=none` takes precedence.
+Tern includes Noto Sans CJK Regular for Chinese fallback, with its license in `licenses/fonts-noto-cjk/`. It looks for an installed UTF-8 character locale when the requested UTF-8 locale is missing or the session uses C, POSIX or a legacy Chinese encoding. It does not convert existing files. With `XMODIFIERS` unset, Tern looks for a running IBus XIM service; a configured input method or `@im=none` takes precedence.
 
 For Chinese text, enable Unicode clipboard exchange in the X server. Tern prefers UTF-8, normalizes Windows line endings on paste and allows slow text transfers to progress in chunks. A bridge that supports only Latin-1 `STRING` cannot carry Chinese.
 
 ### Browser blocks
 
-The bundle includes precompiled ABKit 0.2.11 for musl and its private runtime. Open a browser block in Tern and use the usual split controls to place it alongside a terminal or another block. The archive can be installed and launched offline, but websites still need network access.
+The executable includes precompiled ABKit 0.2.11 for musl and its private runtime. Open a browser block in Tern and use the usual split controls to place it alongside a terminal or another block. Tern can run offline, but websites still need network access.
 
 The browser runs with the ordinary user's permissions, without root. It has no process sandbox and does not require user namespaces or bubblewrap; visit only trusted content. If ABHost is missing or fails, the browser reports an error rather than falling back to an in-process engine. Existing system HTTP(S) proxy settings are preserved; custom proxies for individual pages are not supported in this bundle. Browser operation on the target CentOS systems has not yet been verified.
 
-When an older X11 server lacks Present and cannot share memory, adaptive and fast send changed page regions in small batches. A slow page can catch up progressively while the terminal beside it remains available. Safe keeps full-page uploads.
+When an older X11 server lacks Present and cannot share memory, Tern sends changed page regions in small batches. A slow page can catch up progressively while the terminal beside it remains available.
 
-### Choose a launch mode
+### Fast mode
 
-All three launchers are in the same archive. Execute them rather than sourcing them. Each selects `TERN_CENTOS7_MODE` only for that launch, leaves the caller's environment and saved settings alone, and accepts the same Tern arguments. Quote paths with spaces, for example `"/path with spaces/${bundle}/run.csh" --version`.
+Fast is the only launch mode. Tern prioritizes typing and terminal echo over bulk output. It defaults to an opaque window with no overscroll bounce and a 60 fps ceiling. Saved preferences take precedence. All Tern arguments work directly, for example `"/path with spaces/tern" --version`.
 
-| Launcher | Mode | When to use it |
-| --- | --- | --- |
-| `run.csh` | `adaptive` | Start here. On X11 without Present, batches window geometry queries and tightens in-flight byte and frame limits when X11 replies slow down. |
-| `run-fast.csh` | `fast` | Try when the default still feels slow. Uses higher fixed limits on in-flight bytes and frames on X11 without Present. |
-| `run-safe.csh` | `safe` | Roll back to the conservative upload path and earlier visual defaults if the other modes show glitches or regressions. |
+Tern's built-in language services (LSP) are unavailable. Older settings, commands and plugins cannot turn them on. This does not affect external omp sessions or their own language services.
 
-**Save your work and quit Tern normally, completely, before switching modes.** If the GUI is still running, another launch can hand its request to that process, which keeps the previous mode. Once it has exited, run the desired launcher. Do not kill Tern or remove its configuration, daemon socket, or session data to switch modes.
-
-Adaptive and fast default to an opaque window with no overscroll bounce and a 60 fps ceiling. Adaptive normally paces background work around 30 fps; 60 fps is a ceiling, not a target. Safe keeps the earlier transparent material, overscroll bounce and 30 fps default.
-
-On older servers, adaptive and fast prioritize typing and its terminal echo over bulk output. Without Present, they can also reuse pixels across larger scroll jumps when output arrives in batches.
-
-Values saved in the settings file take precedence over the selected mode's defaults. The older 30 fps default is indistinguishable from an unset value if it was never saved, so the selected mode's default applies. To keep adaptive's X11 behavior while capping the frame rate at 30 fps, launch adaptive and select 30 fps in Settings.
-
-Tern's built-in language services (LSP) are unavailable in all three modes. Older settings that enabled them, commands, and plugins cannot turn them on. This does not affect external omp sessions or their own language services.
-
-Files and Explorer do not show live Git status in any launch mode. Explicit Git views, manual Git actions, editor change markers, and automatic fetching are unchanged.
+Files and Explorer do not show live Git status. Explicit Git views, manual Git actions, editor change markers, and automatic fetching are unchanged.
 
 ### Diagnose display and keyboard issues
 
-Run `./diagnose.csh` from the extracted directory for CPU and memory usage, X11 geometry and latency, XInput and XKB versions, and the special keys advertised by the server. It tests editing and history bindings in a clean tcsh without loading your startup files. This does not launch Tern, read your keystrokes or history, or upload a report. Missing tools and unavailable displays are reported separately. To save a copy, run `./diagnose.csh > tern-diagnose.txt` and review it before sharing.
+Run `./tern --diagnose` for CPU and memory usage, X11 geometry and latency, XInput and XKB versions, and the special keys advertised by the server. It tests editing and history bindings in a clean tcsh without loading your startup files. This does not launch Tern, read your keystrokes or history, or upload a report. Missing tools and unavailable displays are reported separately. To save a copy, run `./tern --diagnose > tern-diagnose.txt` and review it before sharing.
 
 The script infers the keyboard mode from server capabilities. To check the mapping actually loaded in Tern, copy diagnostics from the sidebar's input method menu. `server-XKB` and `server-core` use the X server's map; `local-XKB` and `built-in-US` indicate a local fallback.
 
-If adaptive or fast causes trouble, first quit Tern normally and retry with `run-safe.csh`. If troubleshooting calls for a previous archive, extract it alongside this one and use its original `run.csh` after quitting the current GUI; do not overwrite either bundle or delete your settings.
-
 ### X11 compatibility
 
-The bundled Mesa driver handles software Vulkan X11 swapchains with core X11 uploads when the server lacks Present, as on the older Exceed server. It skips Present requests that would otherwise close the X11 connection before the first frame. X11 servers with Present keep the regular upload path in all three modes.
+The bundled Mesa driver handles software Vulkan X11 swapchains with core X11 uploads when the server lacks Present, as on the older Exceed server. It skips Present requests that would otherwise close the X11 connection before the first frame. X11 servers with Present keep the regular upload path.
 
-On this no-Present path, each swapchain keeps a client copy of the last frame and a server pixmap. A valid damage hint estimates which pixels to scan, and Mesa checks those pixels against the cached frame. Adaptive and fast can verify vertical scrolling against the entire cached frame, move the matching pixels on the server, and upload only newly exposed areas and corrections. They can keep scattered changes in several tight rectangles when that saves transfer work, or fall back to a direct partial or full-frame upload. Safe retains the earlier upload path, which combines highly fragmented changes into one bounding rectangle.
+On this no-Present path, each swapchain keeps a client copy of the last frame and a server pixmap. Mesa can verify vertical scrolling against the entire cached frame, move the matching pixels on the server, and upload only newly exposed areas and corrections. It can keep scattered changes in several tight rectangles when that saves transfer work, or fall back to a direct partial or full-frame upload. Up to four frames and 8 MiB of uploads can be in flight.
 
 With no reliable damage hint, Mesa can compare the frames itself and use a full-window copy from the pixmap. That restores exposed content on the next present. If the cache or pixmap cannot be created, or the format is unsupported, Mesa uploads the entire frame directly to the window.
 

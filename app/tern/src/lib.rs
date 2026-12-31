@@ -68,6 +68,8 @@ pub mod browse;
 pub mod canvas;
 #[cfg(native)]
 pub mod caps;
+#[cfg(target_os = "linux")]
+pub mod centos7;
 pub mod changelog;
 #[cfg(desktop)]
 pub mod cloud;

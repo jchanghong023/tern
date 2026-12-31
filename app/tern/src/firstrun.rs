@@ -585,7 +585,7 @@ pub fn integrate(how: Integration) {
 	if how == Integration::Refresh && crate::commit().is_none() {
 		return;
 	}
-	let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) else {
+	let Ok(exe) = stencil_platform::launcher_path().and_then(fs::canonicalize) else {
 		return;
 	};
 	if in_store(&exe) {

@@ -1,38 +1,34 @@
 #!/bin/sh
-# Quit the existing Tern GUI normally before selecting a different run*.csh
-# launcher; a forwarded window launch keeps the running GUI's mode.
+# Embedded in the ELF. Descriptor 3 points at its compressed runtime.
 set -eu
-root=${0%/bin/launch.sh}
-case $root in
-    *:*) printf 'The Tern bundle path cannot contain a colon.\n' >&2; exit 1 ;;
-esac
+payload_sha=$1
+shift
+launcher=$(/usr/bin/readlink /proc/self/fd/3)
+unset TERN_CENTOS7_ALT_SOCKET
 
 # The terminal restores these before launching the user's shell. Only fixed
 # variable names enter eval; environment values expand in assignment context.
-if [ "${OMP_CONFIG_ROOT+x}" = x ]; then
-    for name in WAYLAND_DISPLAY WAYLAND_SOCKET WSLG_RUNTIME_DIR WSLG_SYSTEM_DISTRO \
-        LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT DISPLAY XAUTHORITY PULSE_SERVER \
-        VK_ADD_DRIVER_FILES VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE \
-        VK_ADD_LAYER_PATH VK_INSTANCE_LAYERS VK_LOADER_LAYERS_ENABLE VK_LOADER_LAYERS_ALLOW \
-        MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER STENCIL_DISPLAY_SERVER STENCIL_GPU_API \
-        STENCIL_GPU VK_DRIVER_FILES VK_ICD_FILENAMES VK_LAYER_PATH VK_IMPLICIT_LAYER_PATH \
-        VK_LOADER_LAYERS_DISABLE XKB_CONFIG_ROOT XLOCALEDIR XDG_DATA_DIRS SHELL \
-        STENCIL_WEBKIT STENCIL_WEBKIT_REQUIRE_AGENT STENCIL_WEBKIT_DIR \
-        TERN_CENTOS7_ROOT TERN_CENTOS7_RUNTIME TERN_DAEMON_SOCKET TERN_DETACHED \
-        TERN_CONFIG_DIR XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_CACHE_HOME \
-        XDG_RUNTIME_DIR TMPDIR STENCIL_LOG_DIR TERN_LOG_DIR STENCIL_ERROR_LOG_DIR \
-        TERN_ERROR_LOG_DIR STENCIL_WEBKIT_DATA_DIR; do
-        backup=TERN_CENTOS7_ORIG_$name
-        if eval "test \"\${$name+x}\" = x"; then
-            eval "$backup=\${$name}"
-            export "$backup"
-        else
-            unset "$backup"
-        fi
-    done
-else
-    unset TERN_CENTOS7_ROOT
-fi
+for name in WAYLAND_DISPLAY WAYLAND_SOCKET WSLG_RUNTIME_DIR WSLG_SYSTEM_DISTRO \
+    LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT DISPLAY XAUTHORITY PULSE_SERVER \
+    VK_ADD_DRIVER_FILES VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE \
+    VK_ADD_LAYER_PATH VK_INSTANCE_LAYERS VK_LOADER_LAYERS_ENABLE VK_LOADER_LAYERS_ALLOW \
+    MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER STENCIL_DISPLAY_SERVER STENCIL_GPU_API \
+    STENCIL_GPU VK_DRIVER_FILES VK_ICD_FILENAMES VK_LAYER_PATH VK_IMPLICIT_LAYER_PATH \
+    VK_LOADER_LAYERS_DISABLE XKB_CONFIG_ROOT XLOCALEDIR XDG_DATA_DIRS SHELL \
+    STENCIL_WEBKIT STENCIL_WEBKIT_REQUIRE_AGENT STENCIL_WEBKIT_DIR \
+    TERN_CENTOS7_ROOT TERN_CENTOS7_RUNTIME TERN_DAEMON_SOCKET TERN_DETACHED \
+    TERN_CONFIG_DIR XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_CACHE_HOME \
+    XDG_RUNTIME_DIR TMPDIR STENCIL_LOG_DIR TERN_LOG_DIR STENCIL_ERROR_LOG_DIR \
+    TERN_ERROR_LOG_DIR STENCIL_WEBKIT_DATA_DIR; do
+    backup=TERN_CENTOS7_ORIG_$name
+    if eval "test \"\${$name+x}\" = x"; then
+        eval "$backup=\${$name}"
+        export "$backup"
+    else
+        unset "$backup"
+    fi
+done
+unset TERN_CENTOS7_ROOT
 
 # Preserve the user's X11 display and authority, but never follow a WSLg
 # Unix display or reuse its audio/runtime directories.
@@ -56,20 +52,6 @@ esac
 if wslg_path "${XAUTHORITY-}"; then unset XAUTHORITY; fi
 if [ "${OMP_CONFIG_ROOT+x}" != x ] && wslg_path "${XDG_RUNTIME_DIR-}"; then unset XDG_RUNTIME_DIR; fi
 case ${PULSE_SERVER-} in */mnt/wslg/*) unset PULSE_SERVER ;; esac
-
-unset VK_ADD_DRIVER_FILES VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE
-unset VK_ADD_LAYER_PATH VK_INSTANCE_LAYERS VK_LOADER_LAYERS_ENABLE VK_LOADER_LAYERS_ALLOW
-unset MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER
-export STENCIL_DISPLAY_SERVER=x11 STENCIL_GPU_API=vulkan STENCIL_GPU=cpu
-export VK_DRIVER_FILES="$root/icd/lvp_icd.json" VK_ICD_FILENAMES="$root/icd/lvp_icd.json"
-export VK_LAYER_PATH="$root/layers" VK_IMPLICIT_LAYER_PATH="$root/layers" VK_LOADER_LAYERS_DISABLE='*'
-export XKB_CONFIG_ROOT="$root/share/X11/xkb" XLOCALEDIR="$root/share/X11/locale"
-export XDG_DATA_DIRS="$root/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export SHELL=/bin/tcsh
-
-# Only the separate ABHost process can load the bundled musl WebKit.
-export STENCIL_WEBKIT=agent STENCIL_WEBKIT_REQUIRE_AGENT=1
-export STENCIL_WEBKIT_DIR="$root/browser"
 
 # Shared homes can span hosts, and cloned machines can share a machine-id.
 # Never claim the old shared daemon.sock or move its snapshots automatically.
@@ -163,10 +145,88 @@ if [ "${OMP_CONFIG_ROOT+x}" = x ]; then
     private_dirs "$storage" || unsafe_storage "$storage"
     profile=$storage/config
     state=$storage/state
+    cache=$storage/bundles
 else
     profile=${TERN_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/tern}
     state=${TERN_CONFIG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/tern}
+    cache=${XDG_CACHE_HOME:-$HOME/.cache}/tern-centos7
 fi
+
+case $cache in
+    *:*|*'
+'*) printf 'Invalid Tern runtime cache path: %s\n' "$cache" >&2; exit 1 ;;
+    /*) ;;
+    *) printf 'Tern needs an absolute cache path: %s\n' "$cache" >&2; exit 1 ;;
+esac
+if [ "${OMP_CONFIG_ROOT+x}" != x ] && [ ! -d "${cache%/*}" ]; then
+    (umask 077; /usr/bin/mkdir -p -- "${cache%/*}")
+fi
+if ! private_dirs "$cache"; then
+    printf 'Unsafe or inaccessible Tern runtime cache: %s\n' "$cache" >&2
+    exit 1
+fi
+
+# Never overwrite files a running window, daemon or another NFS host may
+# still need. A directory becomes visible only after a complete extraction.
+root=$cache/$payload_sha
+if [ ! -d "$root" ]; then
+    (
+        umask 077
+        export PATH=/usr/bin:/bin
+        unset TAR_OPTIONS GZIP
+        exec 9>>"$cache/.lock"
+        /usr/bin/flock -x 9
+        [ ! -d "$root" ] || exit 0
+        tmp=$(/usr/bin/mktemp -d -- "$cache/.install.XXXXXXXX")
+        trap '/usr/bin/rm -rf -- "$tmp"' EXIT
+        trap 'exit 1' HUP INT TERM
+        # Hash exactly the stream tar receives, even during an in-place copy.
+        # A FIFO keeps the compressed payload off disk on small NFS quotas.
+        /usr/bin/mkdir -- "$tmp/tree"
+        /usr/bin/mkfifo -- "$tmp/hash"
+        /usr/bin/sha256sum < "$tmp/hash" > "$tmp/digest" &
+        hash_pid=$!
+        /usr/bin/tee "$tmp/hash" <&3 |
+            /usr/bin/tar --no-same-owner --no-same-permissions -xzf - -C "$tmp/tree"
+        wait "$hash_pid"
+        read -r actual _ < "$tmp/digest"
+        if [ "$actual" != "$payload_sha" ]; then
+            printf 'Tern executable is damaged; copy the entire file again.\n' >&2
+            exit 1
+        fi
+        /usr/bin/mv -T -- "$tmp/tree" "$root"
+    )
+fi
+exec 3<&-
+if [ -L "$root" ] || [ ! -x "$root/bin/tern" ]; then
+    printf 'Cannot execute Tern from its private runtime cache: %s\n' "$root" >&2
+    exit 1
+fi
+
+# Give shells a stable command without putting an arbitrary download directory
+# first on PATH. A restart can exec the prepared binary directly: passing the
+# daemon's open PTYs and sockets through a shell would clobber descriptors.
+install_id=$(printf '%s' "$launcher" | /usr/bin/sha256sum)
+bin=$cache/.bin-${install_id%% *}
+private_dirs "$bin" || unsafe_storage "$bin"
+if [ ! -L "$bin/tern" ]; then
+    /usr/bin/ln -s -- "$launcher" "$bin/tern" 2>/dev/null || [ -L "$bin/tern" ]
+fi
+export TERN_CENTOS7_BIN="$bin"
+
+unset VK_ADD_DRIVER_FILES VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE
+unset VK_ADD_LAYER_PATH VK_INSTANCE_LAYERS VK_LOADER_LAYERS_ENABLE VK_LOADER_LAYERS_ALLOW
+unset MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER
+export STENCIL_DISPLAY_SERVER=x11 STENCIL_GPU_API=vulkan STENCIL_GPU=cpu
+# The inner executable pins driver, keyboard and browser paths to its own
+# runtime on every start, including a daemon handoff and window relaunch.
+export VK_LOADER_LAYERS_DISABLE='*'
+export TERN_CENTOS7_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export SHELL=/bin/tcsh
+
+# Only the separate ABHost process can load the bundled musl WebKit.
+export STENCIL_WEBKIT=agent STENCIL_WEBKIT_REQUIRE_AGENT=1
+
 digest=$(printf '%s\0' "$host" "$machine" "$profile" "$state" | /usr/bin/sha256sum)
 key=$(printf '%.24s' "$digest")
 
@@ -196,7 +256,19 @@ if [ "${OMP_CONFIG_ROOT+x}" = x ]; then
         prepare_fast "$fast" || unsafe_storage "$fast"
     fi
     runtime=$fast/run/$key
+    # The daemon can still own its original socket if tmpfs filled or
+    # recovered. Keep using that socket while caches use the writable tree.
     unset TERN_DAEMON_SOCKET
+    if [ "${1-}" = restart ]; then
+        case $fast in
+            /dev/shm/*) other=$storage/hosts/$key/volatile/run/$key ;;
+            *) other=/dev/shm/tern-$uid/run/$key ;;
+        esac
+        if [ -S "$other/daemon.sock" ] &&
+           [ "$(/usr/bin/stat -c %u:%a -- "$other/daemon.sock")" = "$uid:600" ]; then
+            export TERN_CENTOS7_ALT_SOCKET="$other/daemon.sock"
+        fi
+    fi
     export TERN_CENTOS7_ROOT="$storage" TERN_CONFIG_DIR="$profile"
     export XDG_CONFIG_HOME="$profile" XDG_STATE_HOME="$state" XDG_DATA_HOME="$storage/data"
     export XDG_CACHE_HOME="$fast/cache/$key" XDG_RUNTIME_DIR="$runtime" TMPDIR="$fast/tmp/$key"
@@ -204,6 +276,20 @@ if [ "${OMP_CONFIG_ROOT+x}" = x ]; then
     export STENCIL_ERROR_LOG_DIR="$storage/logs/$key" TERN_ERROR_LOG_DIR="$storage/logs/$key"
     export STENCIL_WEBKIT_DATA_DIR="$storage/browser/$key"
 else
+    # An existing pane's socket takes precedence over the login shell's
+    # profile (startup files may change HOME or XDG_CONFIG_HOME). Publish
+    # the restart in that same private directory, validated below.
+    if [ "${1-}" = restart ] && [ -z "${TERN_DAEMON_SOCKET-}" ]; then
+        case ${TERN_PANE_SOCKET-} in
+            /dev/shm/tern-"$uid"-*/daemon.sock)
+                pane=${TERN_PANE_SOCKET%/daemon.sock}
+                pane_key=${pane#/dev/shm/tern-"$uid"-}
+                case $pane_key in
+                    ''|*[!0-9a-f]*) ;;
+                    *) key=$pane_key ;;
+                esac ;;
+        esac
+    fi
     runtime=/dev/shm/tern-$uid-$key
     # /dev/shm is local and sticky. Never follow, repair or remove a directory
     # planted by somebody else. Concurrent launches may race to create it.
@@ -218,7 +304,6 @@ else
 fi
 export TERN_CENTOS7_RUNTIME="$runtime"
 
-# main.rs consumes its own detach marker before opening a window. Tern has no
-# --foreground flag; suppress its automatic detach so the runtime wrapper
-# waits until the foreground window exits.
+# Keep the original foreground launch behavior. Restarts exec the inner
+# program directly and use Tern's own window restoration markers.
 exec "$root/bin/with-xdg-runtime.sh" /usr/bin/env TERN_DETACHED=1 "$root/bin/tern" "$@"

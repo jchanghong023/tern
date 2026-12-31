@@ -17,8 +17,6 @@ sysroot=$(realpath -e -- "$cache/sysroot")
 driver=$(realpath -e -- "$cache/driver/prefix")
 mesa=$(realpath -e -- "$cache/mesa/prefix")
 loader=$(realpath -e -- "$cache/loader/prefix")
-readonly bundle_dir=tern-$TERN_VERSION-centos7-x86_64
-readonly archive=$bundle_dir.tar.gz
 [[ -f $input ]] || fail "missing Tern release ELF: $input"
 {
     IFS= read -r _
@@ -33,12 +31,10 @@ mkdir -p -- dist
 out=$root/dist
 exec 9<"$out"
 flock 9
-for file in "$out/$archive" "$out/$archive.sha256"; do
-    [[ ! -L $file && ( ! -e $file || -f $file ) ]] || fail "output is not a regular file: $file"
-done
+[[ ! -L $out/tern && ( ! -e $out/tern || -f $out/tern ) ]] || fail "output is not a regular file: $out/tern"
 work=$(mktemp -d "$out/.package.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-stage=$work/$bundle_dir
+stage=$work/runtime
 mkdir -p -- "$stage"/{bin,lib,icd,layers,share/X11,licenses,provenance/centos7}
 sources=$stage/SOURCES.tsv
 printf 'bundle_path\tinput_path\tsha256\torigin\n' > "$sources"
@@ -60,18 +56,10 @@ for notice in LICENSE THIRD-PARTY-NOTICES.txt; do
     install -m 0644 -- "$notice" "$stage/$notice"
     record "$stage/$notice" "$notice" Tern
 done
-for script in run.csh run-fast.csh run-safe.csh diagnose.csh; do
-    install -m 0755 -- "$base/$script" "$stage/$script"
-    record "$stage/$script" "tools/centos7/$script" Tern
-done
-for file in diagnose.sh README.md; do
-    install -m 0644 -- "$base/$file" "$stage/$file"
-    record "$stage/$file" "tools/centos7/$file" Tern
-done
-for script in launch.sh with-xdg-runtime.sh; do
-    install -m 0755 -- "$base/$script" "$stage/bin/$script"
-    record "$stage/bin/$script" "tools/centos7/$script" Tern
-done
+install -m 0644 -- "$base/README.md" "$stage/README.md"
+record "$stage/README.md" tools/centos7/README.md Tern
+install -m 0755 -- "$base/with-xdg-runtime.sh" "$stage/bin/with-xdg-runtime.sh"
+record "$stage/bin/with-xdg-runtime.sh" tools/centos7/with-xdg-runtime.sh Tern
 
 # Ship only the patched ICD. Keep the original archive's deterministic cache timestamp.
 manifest=share/vulkan/icd.d/lvp_icd.x86_64.json
@@ -114,7 +102,7 @@ while IFS= read -r -d '' compose; do
 done < "$work/compose-includes"
 
 # Keep the collection intact: the portable scanner selects the SC face by
-# family, not the first (Japanese) face. launch.sh adds share to XDG_DATA_DIRS.
+# family, not the first (Japanese) face. Tern adds share to XDG_DATA_DIRS.
 stage_font() {
     local package=$1 font=$2 notice=/usr/share/doc/$1/copyright
     local origin="$package (provenance/noarch-data.tsv)"
@@ -253,10 +241,7 @@ CENTOS7_CACHE=$cache bash "$base/browser-runtime.sh" "$stage"
 
 { head -n 1 "$sources"; tail -n +2 "$sources" | sort; } > "$work/sources.tsv"
 mv -- "$work/sources.tsv" "$sources"
-CENTOS7_CACHE=$cache bash "$base/verify.sh" "$stage"
-tar --sort=name --format=gnu --mtime="@$source_mtime" --owner=0 --group=0 --numeric-owner \
-    --mode='u+rwX,go+rX,go-w,u-s,g-s,o-t' -C "$work" -cf - "$bundle_dir" | gzip -n -1 > "$work/$archive"
-(cd -- "$work"; sha256sum -- "$archive" > "$archive.sha256")
-mv -fT -- "$work/$archive" "$out/$archive"
-mv -fT -- "$work/$archive.sha256" "$out/$archive.sha256"
-printf '%s\n' "dist/$archive" "dist/$archive.sha256"
+CENTOS7_CACHE=$cache bash "$base/wrap.sh" "$stage" "$source_mtime" "$work/tern"
+CENTOS7_CACHE=$cache bash "$base/verify.sh" "$stage" "$work/tern"
+mv -fT -- "$work/tern" "$out/tern"
+sha256sum dist/tern

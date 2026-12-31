@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Run from the repository root: bash tools/centos7/verify.sh "$staging_root"
+# Run from the repository root: bash tools/centos7/verify.sh "$staging_root" "$launcher"
 # The launcher and ELF search contract below is the CentOS 7 bundle's, not ldd's.
 set -euo pipefail
 export LC_ALL=C
 unset CDPATH TAR_OPTIONS GZIP
 
 fail() { printf 'verify.sh: %s\n' "$*" >&2; exit 1; }
-[[ $# == 1 && $1 == /* && ${CENTOS7_CACHE-} == /* ]] ||
-    fail 'usage: CENTOS7_CACHE=/absolute/cache bash tools/centos7/verify.sh /absolute/staging-root'
+[[ $# == 2 && $1 == /* && $2 == /* && ${CENTOS7_CACHE-} == /* ]] ||
+    fail 'usage: CENTOS7_CACHE=/absolute/cache bash tools/centos7/verify.sh /absolute/staging-root /absolute/launcher'
+launcher=$(realpath -e -- "$2")
+[[ -f $launcher && -x $launcher ]] || fail 'missing executable launcher'
 base=$(dirname -- "$(realpath -e -- "$0")")
 stage=$(realpath -e -- "$1")
 sysroot=$(realpath -e -- "$CENTOS7_CACHE/sysroot")
@@ -26,14 +28,11 @@ locale=$stage/share/X11/locale
 digest=$(cd -- "$locale" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
 [[ ${digest%% *} == 4f101530c3b3616191e6e7b9d48fabd6f0387dc5f845eaf3272de165c616d947 ]] ||
     fail 'bundled X11 locale data does not match the pinned payload'
-for script in run.csh run-fast.csh run-safe.csh diagnose.csh bin/launch.sh bin/with-xdg-runtime.sh browser/ABHost; do
+for script in bin/with-xdg-runtime.sh browser/ABHost; do
     [[ -f $stage/$script && -x $stage/$script && ! -L $stage/$script ]] ||
         fail "missing executable bundle script: $script"
 done
-for file in diagnose.sh README.md; do
-    [[ -f $stage/$file && -r $stage/$file && ! -L $stage/$file ]] ||
-        fail "missing readable bundle file: $file"
-done
+[[ -f $stage/README.md && -r $stage/README.md && ! -L $stage/README.md ]] || fail 'missing bundle README'
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -77,18 +76,6 @@ for dir in bin lib icd layers browser browser/engine browser/runtime browser/run
     [[ -d $stage/$dir && ! -L $stage/$dir ]] || fail "missing bundle directory: $dir"
 done
 [[ -z $(find "$stage/layers" -mindepth 1 -print -quit) ]] || fail 'Vulkan layer directory is not empty'
-for line in \
-    'unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT' \
-    'unset VK_ADD_DRIVER_FILES VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE' \
-    'export STENCIL_DISPLAY_SERVER=x11 STENCIL_GPU_API=vulkan STENCIL_GPU=cpu' \
-    'export STENCIL_WEBKIT=agent STENCIL_WEBKIT_REQUIRE_AGENT=1' \
-    'export STENCIL_WEBKIT_DIR="$root/browser"' \
-    'export VK_DRIVER_FILES="$root/icd/lvp_icd.json" VK_ICD_FILENAMES="$root/icd/lvp_icd.json"' \
-    'export XKB_CONFIG_ROOT="$root/share/X11/xkb" XLOCALEDIR="$root/share/X11/locale"' \
-    'export XDG_DATA_DIRS="$root/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"' \
-    "export VK_LAYER_PATH=\"\$root/layers\" VK_IMPLICIT_LAYER_PATH=\"\$root/layers\" VK_LOADER_LAYERS_DISABLE='*'"; do
-    grep -Fxq -- "$line" "$stage/bin/launch.sh" || fail "launcher isolation contract missing: $line"
-done
 # Check the staged bytes against dpkg's package metadata, independently of
 # the SHA-256 inventory generated from staging. No host font lookup is needed.
 verify_font() {
@@ -157,6 +144,7 @@ provider() {
 [[ -x $entry && ! -L $entry ]] || fail 'missing bin/tern executable'
 loader=$(provider "${interpreter##*/}" no)
 [[ -f $sysroot$interpreter && $(realpath -e -- "$sysroot$interpreter") == "$loader" ]] || fail "missing CentOS 7 interpreter: $interpreter"
+add "$launcher"
 add "$entry"
 add "$loader"
 printf 'DSO\t%s\n' "$loader" >> "$work/records"
@@ -261,7 +249,11 @@ for ((i=0; i<${#queue[@]}; i++)); do
     [[ -z $interp || $interp == "$interpreter" ]] || fail "unexpected interpreter: $path: $interp"
     printf 'TYPE\t%s\t%s\n' "$path" "$kind" >> "$work/records"
     private=no
-    if [[ $path == "$stage/"* ]]; then
+    if [[ $path == "$launcher" ]]; then
+        [[ $interp == "$interpreter" && $has_rpath == no && $has_runpath == no ]] ||
+            fail 'the launcher must run with only the CentOS interpreter and system libraries'
+        printf 'BUNDLE\t%s\n' "$path" >> "$work/records"
+    elif [[ $path == "$stage/"* ]]; then
         if glibc "${path##*/}" || glibc "$soname"; then fail "bundled glibc: $path"; fi
         if [[ $has_rpath == yes ]]; then search_path "$path" "$rpath"; fi
         if [[ $has_runpath == yes ]]; then search_path "$path" "$runpath"; fi

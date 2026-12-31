@@ -290,7 +290,7 @@ fn written(
 	app: &AppIdentity,
 	associations: &Associations,
 ) -> Result<Vec<(PathBuf, String)>, HostError> {
-	let exe = std::env::current_exe().map_err(|err| HostError::Failed(err.to_string()))?;
+	let exe = super::launcher_path().map_err(|err| HostError::Failed(err.to_string()))?;
 	let folders = associations.folders && folders_have_default(Env::current());
 	Ok(files(app, associations, &exe.to_string_lossy(), folders, &data_home()?))
 }

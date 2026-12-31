@@ -1,6 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Build and verify an unofficial offline CentOS 7 x86_64 bundle on Ubuntu, without Docker.
+# Build and verify dist/tern, the offline CentOS 7 x86_64 executable.
 package-centos7:
     #!/usr/bin/env bash
     set -euo pipefail

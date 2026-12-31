@@ -2622,6 +2622,8 @@ pub fn relaunch(why: Relaunch, windows: &[String], place: &Place) -> Result<(), 
 			)
 		})?,
 	};
+	#[cfg(target_os = "linux")]
+	let exe = crate::centos7::restart_target().unwrap_or(exe);
 	let mut command = Command::new(exe);
 	if why == Relaunch::Update {
 		command.env(RESTARTED_ENV, "1");

@@ -208,6 +208,11 @@ impl Daemon {
 			self.send(window, &Reply::Relaunch);
 		}
 		let installed = self.life.installed();
+		#[cfg(target_os = "linux")]
+		let installed = match crate::centos7::restart_target() {
+			Some(exe) => Ok(exe.to_string_lossy().into_owned()),
+			None => installed,
+		};
 		tracing::info!(windows = windows.len(), kept = ?installed.as_ref().err(), "restarting Tern");
 		// A window running this daemon in its own process (for its panes)
 		// takes the daemon along as it restarts: the asker hears at once, as

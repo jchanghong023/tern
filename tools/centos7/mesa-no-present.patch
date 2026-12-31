@@ -8,7 +8,7 @@
  #ifdef XCB_KEYSYMS_AVAILABLE
  #include <xcb/xcb_keysyms.h>
  #endif
-@@ -77,6 +78,32 @@
+@@ -77,6 +78,13 @@
  #endif
  
  #define MAX_DAMAGE_RECTS 64
@@ -16,32 +16,13 @@
 +#define X11_SW_PACK_BYTES (64 * 1024)
 +#define X11_SW_GEOMETRY_POLL_US 1000
 +#define X11_SW_PROBE_BATCH_NS (40 * 1000 * 1000)
-+#define X11_SW_DELAY_TARGET_NS (15 * 1000 * 1000)
 +#define X11_SW_CHUNK_BYTES (512 * 1024)
-+#define X11_SW_FLIGHT_MIN (1024 * 1024)
-+#define X11_SW_FLIGHT_ADAPTIVE_MAX (4 * 1024 * 1024)
-+#define X11_SW_FLIGHT_FAST_MAX (8 * 1024 * 1024)
-+
-+enum tern_centos7_mode {
-+   TERN_CENTOS7_SAFE,
-+   TERN_CENTOS7_ADAPTIVE,
-+   TERN_CENTOS7_FAST,
-+};
-+
-+static enum tern_centos7_mode
-+x11_sw_mode(void)
-+{
-+   const char *mode = getenv("TERN_CENTOS7_MODE");
-+   if (mode && strcmp(mode, "adaptive") == 0)
-+      return TERN_CENTOS7_ADAPTIVE;
-+   if (mode && strcmp(mode, "fast") == 0)
-+      return TERN_CENTOS7_FAST;
-+   return TERN_CENTOS7_SAFE;
-+}
++#define X11_SW_FLIGHT_BYTES (8 * 1024 * 1024)
++#define X11_SW_FLIGHT_FRAMES 4
  
  struct wsi_x11_connection {
     bool has_dri3;
-@@ -296,9 +323,11 @@
+@@ -296,9 +304,11 @@
        return NULL;
     }
  
@@ -54,7 +35,7 @@
        xcb_dri3_query_version_cookie_t ver_cookie;
        xcb_dri3_query_version_reply_t *ver_reply;
  
-@@ -312,7 +341,6 @@
+@@ -312,7 +322,6 @@
     }
  #endif
  
@@ -62,7 +43,7 @@
  #ifdef HAVE_X11_DRM
     if (wsi_conn->has_present) {
        xcb_present_query_version_cookie_t ver_cookie;
-@@ -329,7 +357,7 @@
+@@ -329,7 +338,7 @@
  #endif
  
     wsi_conn->has_xfixes = xfixes_reply->present != 0;
@@ -71,7 +52,7 @@
        xcb_xfixes_query_version_cookie_t ver_cookie;
        xcb_xfixes_query_version_reply_t *ver_reply;
  
-@@ -1095,6 +1123,7 @@
+@@ -1095,6 +1104,7 @@
     bool                                         has_dri3_modifiers;
     bool                                         has_mit_shm;
     bool                                         has_async_may_tear;
@@ -79,7 +60,7 @@
  
     xcb_connection_t *                           conn;
     xcb_window_t                                 window;
-@@ -1102,6 +1131,24 @@
+@@ -1102,6 +1112,19 @@
     uint32_t                                     depth;
     VkExtent2D                                   extent;
  
@@ -89,22 +70,17 @@
 +   xcb_pixmap_t                                 sw_pixmap;
 +   uint8_t *                                    sw_previous;
 +
-+   /* No-Present queue manager. Safe retains one frame of lookahead. In
-+    * optimized modes a geometry reply retires the wire work preceding it. */
-+   enum tern_centos7_mode                       centos7_mode;
++   /* A geometry reply retires the wire work preceding it. */
 +   xcb_get_geometry_cookie_t                    sw_geometry;
-+   bool                                         sw_unchecked_frame;
-+   bool                                         sw_congested;
 +   unsigned                                     sw_flight_frames, sw_probe_frames;
 +   size_t                                       sw_flight_bytes, sw_probe_bytes;
-+   size_t                                       sw_flight_limit;
-+   int64_t                                      sw_batch_start_ns, sw_min_rtt_ns;
++   int64_t                                      sw_batch_start_ns;
 +   VkResult                                     sw_transport_error;
 +
     blake3_hash                                  dri3_modifier_hash;
  
     xcb_present_event_t                          event_id;
-@@ -1470,6 +1517,770 @@
+@@ -1470,6 +1493,572 @@
     return x11_swapchain_result(chain, VK_SUCCESS);
  }
  #endif
@@ -170,31 +146,6 @@
 +   return xcb_create_pixmap_checked(chain->conn, chain->depth, pixmap,
 +                                     chain->window,
 +                                     chain->extent.width, chain->extent.height);
-+}
-+
-+/* A broad change is likely to exceed the diff budget. Sample before doing a
-+ * pixel-by-pixel scan; false positives only select the full upload earlier. */
-+static bool
-+x11_sw_likely_dense(const struct x11_swapchain *chain, const uint8_t *pixels,
-+                    size_t pitch)
-+{
-+   int width = chain->extent.width, height = chain->extent.height;
-+   if (width < 128 || height < 64)
-+      return false;
-+
-+   size_t prev_pitch = (size_t)width * 4;
-+   unsigned same = 0;
-+   for (int row = 1; row < 16; row += 2) {
-+      int y = row * height / 16;
-+      const uint8_t *src = pixels + y * pitch;
-+      const uint8_t *prev = chain->sw_previous + y * prev_pitch;
-+      for (int col = 1; col < 16; col += 2) {
-+         int x = col * width / 16;
-+         if (memcmp(src + x * 4, prev + x * 4, 4) == 0 && ++same > 16)
-+            return false;
-+      }
-+   }
-+   return true;
 +}
 +
 +static unsigned
@@ -290,129 +241,6 @@
 +{
 +   x11_sw_copy_area(chain, chain->sw_pixmap, chain->window,
 +                    rect.x, rect.y, rect.x, rect.y, rect.width, rect.height);
-+}
-+
-+/* Exact runs of changed pixels, merging equal spans on consecutive rows.
-+ * For hints, also track tight bounds; after the run limit only scan row edges.
-+ * Without a hint, let the caller use its usual full-frame upload fallback. */
-+static int
-+x11_sw_damage(const struct x11_swapchain *chain, const uint8_t *pixels, size_t pitch,
-+              xcb_rectangle_t scan, xcb_rectangle_t rects[MAX_DAMAGE_RECTS],
-+              xcb_rectangle_t *bounds)
-+{
-+   size_t prev_pitch = (size_t)chain->extent.width * 4;
-+   size_t remaining = (size_t)scan.width * scan.height / 2;
-+   int right = scan.x + scan.width, bottom = scan.y + scan.height;
-+   int min_x = right, max_x = scan.x, min_y = bottom, max_y = scan.y;
-+   int count = 0;
-+
-+   if (!bounds && x11_sw_likely_dense(chain, pixels, pitch))
-+      return -1;
-+
-+   for (int y = scan.y; y < bottom; y++) {
-+      const uint8_t *row = pixels + y * pitch;
-+      const uint8_t *prev = chain->sw_previous + y * prev_pitch;
-+      if (memcmp(row + scan.x * 4, prev + scan.x * 4, scan.width * 4) == 0)
-+         continue;
-+
-+      int left = scan.x, end = right;
-+      if (bounds) {
-+         while (left + 16 <= end && memcmp(row + left * 4, prev + left * 4, 64) == 0)
-+            left += 16;
-+         while (memcmp(row + left * 4, prev + left * 4, 4) == 0)
-+            left++;
-+         while (end - 16 > left &&
-+                memcmp(row + (end - 16) * 4, prev + (end - 16) * 4, 64) == 0)
-+            end -= 16;
-+         while (memcmp(row + (end - 1) * 4, prev + (end - 1) * 4, 4) == 0)
-+            end--;
-+
-+         min_x = MIN2(min_x, left);
-+         max_x = MAX2(max_x, end);
-+         min_y = MIN2(min_y, y);
-+         max_y = y + 1;
-+         if (count < 0)
-+            continue;
-+      }
-+
-+      for (int x = left; x < end;) {
-+         if (x + 16 <= end && memcmp(row + x * 4, prev + x * 4, 64) == 0) {
-+            x += 16;
-+            continue;
-+         }
-+         if (memcmp(row + x * 4, prev + x * 4, 4) == 0) {
-+            x++;
-+            continue;
-+         }
-+
-+         int start = x++;
-+         while (x < end && memcmp(row + x * 4, prev + x * 4, 4) != 0)
-+            x++;
-+         int span = x - start;
-+         if (!bounds) {
-+            if ((size_t)span > remaining)
-+               return -1;
-+            remaining -= span;
-+         }
-+
-+         int i = 0;
-+         for (; i < count; i++) {
-+            if (rects[i].x == start && rects[i].width == span &&
-+                rects[i].y + rects[i].height == y) {
-+               rects[i].height++;
-+               break;
-+            }
-+         }
-+         if (i == count) {
-+            if (count == MAX_DAMAGE_RECTS) {
-+               if (!bounds)
-+                  return -1;
-+               count = -1;
-+               break;
-+            }
-+            rects[count++] = (xcb_rectangle_t) { start, y, span, 1 };
-+         }
-+      }
-+   }
-+
-+   if (bounds && count != 0)
-+      *bounds = (xcb_rectangle_t) { min_x, min_y, max_x - min_x, max_y - min_y };
-+   return count;
-+}
-+
-+static void
-+x11_sw_put_local(struct x11_swapchain *chain, const struct x11_image *image,
-+                 const uint8_t *pixels, size_t pitch, size_t max_bytes)
-+{
-+   /* Budget fragmentation, not strips needed to fit a bounding box under the
-+    * maximum request length. Count both upload strips and CopyArea requests. */
-+   unsigned extra_requests = X11_SW_LOCAL_EXTRA_REQUESTS;
-+   for (int i = 0; i < image->rectangle_count; i++) {
-+      xcb_rectangle_t rects[MAX_DAMAGE_RECTS], bounds;
-+      int count = x11_sw_damage(chain, pixels, pitch, image->rects[i], rects, &bounds);
-+      if (count == 0)
-+         continue;
-+
-+      if (count > 1) {
-+         unsigned box_requests = x11_sw_local_requests(pitch, max_bytes, bounds);
-+         unsigned requests = 0;
-+         for (int j = 0; j < count; j++)
-+            requests += x11_sw_local_requests(pitch, max_bytes, rects[j]);
-+         if (requests > box_requests + extra_requests)
-+            count = -1;
-+         else if (requests > box_requests)
-+            extra_requests -= requests - box_requests;
-+      }
-+
-+      if (count < 0) {
-+         rects[0] = bounds;
-+         count = 1;
-+      }
-+      for (int j = 0; j < count; j++) {
-+         x11_sw_put_rect(chain, chain->sw_pixmap, pixels, pitch, max_bytes, rects[j]);
-+         x11_sw_copy_rect(chain, rects[j]);
-+      }
-+   }
 +}
 +
 +#define X11_SW_DIFF_COLS 16
@@ -638,9 +466,9 @@
 +}
 +
 +static void
-+x11_sw_put_adaptive(struct x11_swapchain *chain, const uint8_t *pixels,
-+                    size_t pitch, size_t max_bytes, xcb_rectangle_t full,
-+                    bool has_hint)
++x11_sw_put_changes(struct x11_swapchain *chain, const uint8_t *pixels,
++                   size_t pitch, size_t max_bytes, xcb_rectangle_t full,
++                   bool has_hint)
 +{
 +   struct x11_sw_plan direct, shifted;
 +   struct x11_sw_scroll scroll = { 0 };
@@ -701,31 +529,13 @@
 +   size_t pitch = image->base.row_pitches[0];
 +   const xcb_rectangle_t full = { 0, 0, chain->extent.width, chain->extent.height };
 +
-+   if (chain->sw_has_frame && chain->centos7_mode != TERN_CENTOS7_SAFE) {
-+      x11_sw_put_adaptive(chain, pixels, pitch, max_bytes, full,
++   if (chain->sw_has_frame) {
++      x11_sw_put_changes(chain, pixels, pitch, max_bytes, full,
 +                         image->rectangle_count > 0);
 +      return;
 +   }
-+
-+   if (chain->sw_has_frame && image->rectangle_count > 0) {
-+      x11_sw_put_local(chain, image, pixels, pitch, max_bytes);
-+      return;
-+   }
-+
-+   xcb_rectangle_t rects[MAX_DAMAGE_RECTS];
-+   int count = chain->sw_has_frame
-+      ? x11_sw_damage(chain, pixels, pitch, full, rects, NULL) : -1;
-+   if (count < 0) {
-+      xcb_drawable_t dst = chain->sw_pixmap ? chain->sw_pixmap : chain->window;
-+      x11_sw_put_rect(chain, dst, pixels, pitch, max_bytes, full);
-+   } else {
-+      for (int i = 0; i < count; i++)
-+         x11_sw_put_rect(chain, chain->sw_pixmap, pixels, pitch, max_bytes, rects[i]);
-+   }
-+
-+   /* Without a region hint, restore the whole window even if no pixels changed.
-+    * The connection orders uploads before copies, and the GC has
-+    * GraphicsExposures disabled. */
++   xcb_drawable_t dst = chain->sw_pixmap ? chain->sw_pixmap : chain->window;
++   x11_sw_put_rect(chain, dst, pixels, pitch, max_bytes, full);
 +   if (chain->sw_pixmap)
 +      x11_sw_copy_rect(chain, full);
 +}
@@ -734,11 +544,9 @@
 +x11_sw_flush_geometry(struct x11_swapchain *chain)
 +{
 +   assert(!chain->sw_geometry.sequence);
-+   if (chain->centos7_mode != TERN_CENTOS7_SAFE) {
-+      chain->sw_batch_start_ns = os_time_get_nano();
-+      chain->sw_probe_bytes = chain->sw_flight_bytes;
-+      chain->sw_probe_frames = chain->sw_flight_frames;
-+   }
++   chain->sw_batch_start_ns = os_time_get_nano();
++   chain->sw_probe_bytes = chain->sw_flight_bytes;
++   chain->sw_probe_frames = chain->sw_flight_frames;
 +   chain->sw_geometry = xcb_get_geometry(chain->conn, chain->window);
 +   return xcb_flush(chain->conn) > 0 ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
 +}
@@ -770,28 +578,8 @@
 +   if (result != VK_SUCCESS)
 +      return result;
 +
-+   if (chain->centos7_mode != TERN_CENTOS7_SAFE) {
-+      chain->sw_flight_bytes -= chain->sw_probe_bytes;
-+      chain->sw_flight_frames -= chain->sw_probe_frames;
-+      if (chain->centos7_mode == TERN_CENTOS7_ADAPTIVE) {
-+         int64_t rtt = os_time_get_nano() - chain->sw_batch_start_ns;
-+         if (!chain->sw_min_rtt_ns || rtt < chain->sw_min_rtt_ns)
-+            chain->sw_min_rtt_ns = rtt;
-+
-+         /* Compare drain time with the initial empty-window reply. Reduce
-+          * queued bytes quickly on a slow drain; restore capacity gradually. */
-+         chain->sw_congested = rtt - chain->sw_min_rtt_ns > X11_SW_DELAY_TARGET_NS;
-+         if (chain->sw_congested)
-+            chain->sw_flight_limit = MAX2(chain->sw_flight_limit / 2, X11_SW_FLIGHT_MIN);
-+         else if (chain->sw_probe_bytes >= chain->sw_flight_limit / 2)
-+            chain->sw_flight_limit = MIN2(chain->sw_flight_limit + 128 * 1024,
-+                                          X11_SW_FLIGHT_ADAPTIVE_MAX);
-+      }
-+   } else if (chain->sw_unchecked_frame) {
-+      /* Safe continues to check the one frame following the previous probe. */
-+      chain->sw_unchecked_frame = false;
-+      result = x11_sw_flush_geometry(chain);
-+   }
++   chain->sw_flight_bytes -= chain->sw_probe_bytes;
++   chain->sw_flight_frames -= chain->sw_probe_frames;
 +
 +   return result;
 +}
@@ -802,18 +590,11 @@
 +   return chain->sw_flight_frames || chain->sw_flight_bytes;
 +}
 +
-+static unsigned
-+x11_sw_frame_limit(const struct x11_swapchain *chain)
-+{
-+   return chain->centos7_mode == TERN_CENTOS7_FAST ? 4 :
-+          chain->sw_congested ? 2 : 3;
-+}
-+
 +static bool
 +x11_sw_flight_full(const struct x11_swapchain *chain)
 +{
-+   return chain->sw_flight_frames >= x11_sw_frame_limit(chain) ||
-+          chain->sw_flight_bytes >= chain->sw_flight_limit;
++   return chain->sw_flight_frames >= X11_SW_FLIGHT_FRAMES ||
++          chain->sw_flight_bytes >= X11_SW_FLIGHT_BYTES;
 +}
 +
 +static bool
@@ -821,8 +602,8 @@
 +{
 +   /* Start draining before reaching the cap so subsequent frames can overlap
 +    * the reply. The deadline also validates a small or final idle update. */
-+   return chain->sw_flight_frames >= x11_sw_frame_limit(chain) - 1 ||
-+          chain->sw_flight_bytes >= chain->sw_flight_limit / 2 ||
++   return chain->sw_flight_frames >= X11_SW_FLIGHT_FRAMES - 1 ||
++          chain->sw_flight_bytes >= X11_SW_FLIGHT_BYTES / 2 ||
 +          os_time_get_nano() - chain->sw_batch_start_ns >= X11_SW_PROBE_BATCH_NS;
 +}
 +
@@ -842,15 +623,12 @@
 +static bool
 +x11_sw_reserve_wire(struct x11_swapchain *chain, size_t bytes)
 +{
-+   if (chain->centos7_mode == TERN_CENTOS7_SAFE)
-+      return true;
-+
-+   assert(bytes <= X11_SW_FLIGHT_MIN);
++   assert(bytes <= X11_SW_FLIGHT_BYTES);
 +   while (chain->sw_transport_error == VK_SUCCESS &&
-+          chain->sw_flight_bytes + bytes > chain->sw_flight_limit) {
++          chain->sw_flight_bytes + bytes > X11_SW_FLIGHT_BYTES) {
 +      chain->sw_transport_error = x11_sw_poll_geometry(chain);
 +      if (chain->sw_transport_error != VK_SUCCESS ||
-+          chain->sw_flight_bytes + bytes <= chain->sw_flight_limit)
++          chain->sw_flight_bytes + bytes <= X11_SW_FLIGHT_BYTES)
 +         break;
 +      if (!chain->sw_geometry.sequence) {
 +         chain->sw_transport_error = x11_sw_flush_geometry(chain);
@@ -875,7 +653,7 @@
  /**
   * Send image to X server unaccelerated (software drivers).
   */
-@@ -1478,23 +2289,41 @@
+@@ -1478,23 +2067,41 @@
  {
     assert(!chain->base.image_info.explicit_sync);
     struct x11_image *image = &chain->images[image_index];
@@ -883,7 +661,7 @@
 -   /* Begin querying this before submitting the frame for improved async performance.
 -    * In this _sw() mode we're expecting network round-trip delay, not just UNIX socket delay. */
 -   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
-+   bool paced = chain->centos7_mode != TERN_CENTOS7_SAFE;
++   bool paced = chain->sw_no_present;
 +   if (paced && !x11_sw_has_flight(chain))
 +      chain->sw_batch_start_ns = os_time_get_nano();
 +
@@ -923,7 +701,7 @@
              cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
                                     chain->window, chain->gc,
                                     rect.width,
-@@ -1507,7 +2336,10 @@
+@@ -1507,7 +2114,10 @@
              data += stride_b;
           }
        }
@@ -935,7 +713,7 @@
        cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
                               chain->window,
                               chain->gc,
-@@ -1518,11 +2350,15 @@
+@@ -1518,11 +2128,15 @@
                               image->base.cpu_map);
        xcb_discard_reply(chain->conn, cookie.sequence);
     } else {
@@ -952,7 +730,7 @@
           cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
                                  chain->window,
                                  chain->gc,
-@@ -1537,26 +2373,45 @@
+@@ -1537,26 +2151,33 @@
        }
     }
  
@@ -977,18 +755,6 @@
 +         result = x11_sw_flush_geometry(chain);
 +      else if (xcb_flush(chain->conn) <= 0)
 +         result = VK_ERROR_SURFACE_LOST_KHR;
-+   } else if (chain->sw_no_present) {
-+      /* The server processes GetGeometry after the frame's uploads and copy.
-+       * Recycle the client image once XCB has copied its data, but limit how
-+       * far we can get ahead of the server at the top of the present queue. */
-+      if (chain->sw_geometry.sequence) {
-+         assert(!chain->sw_unchecked_frame);
-+         chain->sw_unchecked_frame = true;
-+         if (xcb_flush(chain->conn) <= 0)
-+            result = VK_ERROR_SURFACE_LOST_KHR;
-+      } else {
-+         result = x11_sw_flush_geometry(chain);
-+      }
     } else {
 -      result = VK_ERROR_SURFACE_LOST_KHR;
 +      int flushed = xcb_flush(chain->conn);
@@ -1014,7 +780,7 @@
     return result;
  }
  
-@@ -1809,9 +2664,13 @@
+@@ -1809,9 +2430,13 @@
     if (status < 0)
        return status;
  
@@ -1031,7 +797,7 @@
        xcb_rectangle_t *rects = chain->images[image_index].rects;
  
        update_area = chain->images[image_index].update_region;
-@@ -1932,6 +2791,24 @@
+@@ -1932,6 +2557,24 @@
     return 0;
  }
  
@@ -1056,12 +822,12 @@
  /**
   * Presentation thread.
   *
-@@ -1956,13 +2833,43 @@
+@@ -1956,13 +2599,30 @@
     u_thread_setname("WSI swapchain queue");
  
     uint64_t target_msc = 0;
 +   bool sw_first_present = true;
-+   bool paced = chain->centos7_mode != TERN_CENTOS7_SAFE;
++   bool paced = chain->sw_no_present;
  
     while (x11_swapchain_read_status_atomic(chain) >= 0) {
 +      if (paced) {
@@ -1069,14 +835,6 @@
 +         if (result < 0)
 +            break;
 +         if (x11_sw_flight_full(chain)) {
-+            os_time_sleep(X11_SW_GEOMETRY_POLL_US);
-+            continue;
-+         }
-+      } else if (chain->sw_unchecked_frame) {
-+         result = x11_sw_poll_geometry(chain);
-+         if (result < 0)
-+            break;
-+         if (chain->sw_unchecked_frame) {
 +            os_time_sleep(X11_SW_GEOMETRY_POLL_US);
 +            continue;
 +         }
@@ -1093,16 +851,11 @@
 +         result = wsi_queue_pull(&chain->present_queue, &image_index, timeout);
 +      }
 +      if (result == VK_TIMEOUT) {
-+         if (paced)
-+            continue; /* Poll and, if due, send the batch marker at loop entry. */
-+         result = x11_sw_poll_geometry(chain);
-+         if (result < 0)
-+            break;
-+         continue;
++         continue; /* Poll and, if due, send the batch marker at loop entry. */
        }
  
        /* The status can change underneath us if the swapchain is destroyed
-@@ -1988,6 +2895,14 @@
+@@ -1988,6 +2648,14 @@
           }
        }
  
@@ -1117,7 +870,7 @@
        mtx_lock(&chain->thread_state_lock);
  
        /* In IMMEDIATE and MAILBOX modes, there is a risk that we have exhausted the presentation queue,
-@@ -2028,6 +2943,9 @@
+@@ -2028,6 +2696,9 @@
        mtx_unlock(&chain->thread_state_lock);
     }
  
@@ -1127,7 +880,7 @@
     mtx_lock(&chain->thread_state_lock);
     x11_swapchain_result(chain, result);
     if (!chain->base.image_info.explicit_sync)
-@@ -2414,7 +3332,14 @@
+@@ -2414,7 +3085,14 @@
     /* Push a UINT32_MAX to wake up the manager */
     wsi_queue_push(&chain->present_queue, UINT32_MAX);
     thrd_join(chain->queue_manager, NULL);
@@ -1143,7 +896,7 @@
  
     if (!chain->base.image_info.explicit_sync)
        wsi_queue_destroy(&chain->acquire_queue);
-@@ -2423,12 +3348,14 @@
+@@ -2423,12 +3101,14 @@
     for (uint32_t i = 0; i < chain->base.image_count; i++)
        x11_image_finish(chain, pAllocator, &chain->images[i]);
  #ifdef HAVE_X11_DRM
@@ -1164,7 +917,7 @@
  #endif
     mtx_destroy(&chain->present_progress_mutex);
     u_cnd_monotonic_destroy(&chain->present_progress_cond);
-@@ -2547,7 +3474,11 @@
+@@ -2547,7 +3227,11 @@
     struct wsi_x11_connection *wsi_conn =
        wsi_x11_get_connection(wsi_device, conn);
     if (!wsi_conn)
@@ -1177,7 +930,7 @@
  
     /* Get number of images in our swapchain. This count depends on:
      * - requested minimal image count
-@@ -2618,13 +3549,15 @@
+@@ -2618,13 +3302,15 @@
  
     uint32_t present_caps = 0;
  #ifdef HAVE_X11_DRM
@@ -1200,20 +953,15 @@
     }
  #endif
  
-@@ -2700,6 +3633,12 @@
+@@ -2700,6 +3386,7 @@
     chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
     chain->has_mit_shm = wsi_conn->has_mit_shm;
     chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
 +   chain->sw_no_present = sw_no_present;
-+   if (sw_no_present) {
-+      chain->centos7_mode = x11_sw_mode();
-+      chain->sw_flight_limit = chain->centos7_mode == TERN_CENTOS7_FAST ?
-+                               X11_SW_FLIGHT_FAST_MAX : 2 * X11_SW_FLIGHT_MIN;
-+   }
  
     /* When images in the swapchain don't fit the window, X can still present them, but it won't
      * happen by flip, only by copy. So this is a suboptimal copy, because if the client would change
-@@ -2729,26 +3668,28 @@
+@@ -2729,26 +3416,28 @@
      */
     chain->copy_is_suboptimal = false;
  #ifdef HAVE_X11_DRM
@@ -1261,7 +1009,7 @@
  #endif
     /* Create the graphics context. */
     chain->gc = xcb_generate_id(chain->conn);
-@@ -2799,17 +3740,35 @@
+@@ -2799,17 +3488,35 @@
     if (ret != thrd_success)
        goto fail_init_fifo_queue;
  
@@ -1301,7 +1049,7 @@
     *swapchain_out = &chain->base;
  
     return VK_SUCCESS;
-@@ -2827,10 +3786,13 @@
+@@ -2827,10 +3534,13 @@
  fail_init_images:
     for (uint32_t j = 0; j < image; j++)
        x11_image_finish(chain, pAllocator, &chain->images[j]);

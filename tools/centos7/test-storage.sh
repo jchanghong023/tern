@@ -1,7 +1,8 @@
 #!/bin/bash
 # Run with bash as root on a Linux test host with mount and UTS namespaces.
-# Only the harness needs privileges. Both real bundle scripts run as nobody.
+# Only the harness needs privileges. The packaged launcher runs as nobody.
 set -euo pipefail
+export CENTOS7_CACHE=${CENTOS7_CACHE:-$HOME/centos7-compat/tern-cache}
 src=$(cd -- "$(dirname -- "$0")" && pwd -P)
 jail=$(mktemp -d /var/tmp/tern-storage.XXXXXXXX)
 trap 'rmdir -- "$jail"' EXIT
@@ -18,14 +19,15 @@ for dir in usr bin sbin lib lib64; do
     mount --bind "/$dir" "$dir"
     mount -o remount,bind,ro "$dir"
 done
-mkdir -p dev/shm etc tmp local tmpdata home capture 'bundle path/bin'
+mkdir -p dev/shm etc tmp local tmpdata home capture proc 'install path' 'bundle path/bin'
+mount -t proc -o nosuid,nodev,noexec proc proc
 touch dev/null
 mount --bind /dev/null dev/null
 printf '%s\n' 0123456789abcdef0123456789abcdef >etc/machine-id
 mount -t tmpfs -o mode=1777,nosuid,nodev,noexec,size=1m tmpfs dev/shm
 uid=65534
 chown "$uid" home capture tmp local tmpdata
-cp "$src/launch.sh" "$src/with-xdg-runtime.sh" 'bundle path/bin/'
+cp "$src/with-xdg-runtime.sh" 'bundle path/bin/'
 browser='bundle path/browser'
 mkdir -p "$browser/runtime/"{engine,etc}
 cp "$src/browser-host.sh" "$browser/ABHost"
@@ -47,6 +49,22 @@ chmod 755 "$browser/ABHost" "$browser/runtime/engine/ld-musl-x86_64.so.1"
 cat >'bundle path/bin/tern' <<'PROBE'
 #!/bin/sh
 set -eu
+root=${0%/bin/tern}
+[ "$TERN_CENTOS7_BIN/tern" -ef '/install path/tern' ]
+[ "$VK_LOADER_LAYERS_DISABLE" = '*' ]
+[ "$STENCIL_DISPLAY_SERVER:$STENCIL_GPU_API:$STENCIL_GPU" = x11:vulkan:cpu ]
+[ "$TERN_CENTOS7_DATA_DIRS" = /usr/local/share:/usr/share ]
+[ "$STENCIL_WEBKIT:$STENCIL_WEBKIT_REQUIRE_AGENT" = agent:1 ]
+export STENCIL_WEBKIT_DIR="$root/browser"
+[ ! -e /proc/self/fd/3 ]
+if [ "$1" = --version ]; then
+    cat "$root/version"
+    exit 0
+fi
+if [ "$1" = restart ]; then
+    printf '%s\n' "$TERN_CENTOS7_RUNTIME"
+    exit 0
+fi
 # Record arrival before assertions so an assertion failure cannot pass a rejection case.
 touch /capture/started
 [ "$#" = 1 ] && [ "$1" = 'argument with spaces' ] || exit 2
@@ -108,6 +126,12 @@ printf '%s\n' "$STENCIL_WEBKIT_DATA_DIR/WebKitHost" > /capture/profile
 exec "$STENCIL_WEBKIT_DIR/ABHost" --data-dir "$STENCIL_WEBKIT_DATA_DIR/WebKitHost"
 PROBE
 chmod 755 'bundle path/bin/'*
+pack() {
+    printf '%s\n' "$1" >'bundle path/version'
+    bash "$src/wrap.sh" 'bundle path' 1 'install path/tern.new'
+    mv -fT 'install path/tern.new' 'install path/tern'
+}
+pack first
 profile='/tmpdata/shared profile'
 mkdir -m 700 home/runtime
 mkdir -m 755 ".$profile"
@@ -123,7 +147,7 @@ launch() {
         XDG_RUNTIME_DIR=/home/runtime XDG_CACHE_HOME= TERN_CONFIG_DIR=/home/config \
         TERN_CENTOS7_ORIG_XDG_STATE_HOME=stale TERN_DAEMON_SOCKET=/local/stale.sock \
         EXPECT="$mode" "$@" chroot --userspec="$uid:$uid" --groups="$uid" . \
-        '/bundle path/bin/launch.sh' 'argument with spaces' 2>capture/log
+        '/install path/tern' 'argument with spaces' 2>capture/log
 }
 accept() {
     launch "$@" || { cat capture/log >&2; exit 1; }
@@ -144,10 +168,45 @@ fallback() {
 }
 hostname red-a
 accept legacy
+# The pane's original daemon, not its startup files' new XDG profile,
+# must see the target of an in-pane restart.
+pane_runtime() {
+    env -i PATH=/usr/sbin:/usr/bin:/bin LANG=C.UTF-8 HOME=/home "$@" \
+        chroot --userspec="$uid:$uid" --groups="$uid" . '/install path/tern' restart
+}
+original=$(pane_runtime)
+changed=$(pane_runtime XDG_CONFIG_HOME=/home/other)
+[[ $original != "$changed" ]]
+[[ $(pane_runtime XDG_CONFIG_HOME=/home/other TERN_PANE_SOCKET="$original/daemon.sock") == "$original" ]]
+[[ $(pane_runtime TERN_PANE_SOCKET="/dev/shm/tern-$uid-abc/../../home/daemon.sock") == "$original" ]]
+version() {
+    env -i PATH=/usr/sbin:/usr/bin:/bin LANG=C.UTF-8 HOME=/home OMP_CONFIG_ROOT="$profile" \
+        chroot --userspec="$uid:$uid" --groups="$uid" . '/install path/tern' --version
+}
+pids=()
+for i in {1..4}; do version >"capture/out$i" & pids+=("$!"); done
+for pid in "${pids[@]}"; do wait "$pid"; done
+for i in {1..4}; do [[ $(<"capture/out$i") == first ]]; done
+bundles=.$profile/tern/bundles
+first=$(stat -c %i "$bundles"/*/bin/tern)
 configured shm
 key=$(cat capture/key)
+[[ $(stat -c %i "$bundles"/*/bin/tern) == "$first" ]]
+printf 'saved settings\n' >".$profile/tern/config/settings.json"
+pack second
+cp 'install path/tern' good
+truncate -s -1 'install path/tern'
+if version 2>capture/log; then exit 1; fi
+cp good 'install path/tern'
+printf 'broken' | dd of='install path/tern' bs=1 seek=65536 conv=notrunc status=none
+if version 2>capture/log; then exit 1; fi
+[[ $(stat -c %i "$bundles"/*/bin/tern) == "$first" ]]
+mv -fT good 'install path/tern'
+[[ $(version) == second ]]
 configured shm
 [[ $(cat capture/key) == "$key" ]]
+[[ $(<".$profile/tern/config/settings.json") == 'saved settings' ]]
+[[ -z $(find "$bundles" -name '.install.*' -print -quit) ]]
 hostname red-b
 configured shm
 [[ $(cat capture/key) != "$key" ]]
@@ -261,6 +320,7 @@ accept disk "OMP_CONFIG_ROOT=$shared"
 [[ $(stat -c %u:%a ".$profile/settings.json") == "$uid:640" ]]
 printf 'existing OMP data\n' | cmp - ".$profile/settings.json"
 [[ -z $(find ".$profile" -mindepth 1 -maxdepth 1 ! -name settings.json ! -name tern -print -quit) ]]
-[[ -z $(find tmp local home -mindepth 1 ! -path home/runtime -print -quit) ]]
+[[ -z $(find tmp local -mindepth 1 -print -quit) ]]
+[[ -z $(find home -mindepth 1 -path home/.cache/tern-centos7 -prune -o ! -path home/.cache ! -path home/runtime -print -quit) ]]
 echo 'CentOS 7 launcher storage checks passed'
 HARNESS

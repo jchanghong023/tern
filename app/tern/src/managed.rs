@@ -1735,6 +1735,10 @@ pub fn pane_path(env: &mut Vec<(String, String)>, base: Option<&[(String, String
 		.filter(|root| root.current().is_file())
 		.map(|root| root.bin())
 		.collect();
+	#[cfg(target_os = "linux")]
+	if let Some(bin) = crate::centos7::bin() {
+		bins.push(bin);
+	}
 	#[cfg(unix)]
 	if let Some(own) = current_path(&[], base)
 		.as_deref()

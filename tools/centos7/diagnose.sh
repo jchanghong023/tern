@@ -1,5 +1,5 @@
 #!/bin/sh
-# Called by diagnose.csh. No report file, terminal input, or raw command output.
+# Embedded as tern --diagnose. No report file, terminal input, or raw command output.
 exec </dev/null
 export LC_ALL=C
 

@@ -47,7 +47,9 @@ use crate::{
 
 #[cfg(target_os = "linux")]
 fn centos_launcher() -> bool {
-	std::env::var_os("TERN_CENTOS7_ROOT").is_some() && std::env::var_os("OMP_CONFIG_ROOT").is_some()
+	crate::centos7::bin().is_some()
+		|| (std::env::var_os("TERN_CENTOS7_ROOT").is_some()
+			&& std::env::var_os("OMP_CONFIG_ROOT").is_some())
 }
 
 /// Undo the CentOS launcher before applying a window's authoritative desktop

@@ -53,7 +53,6 @@ use std::{
 };
 
 pub use ime::{XimState, XimStatus};
-pub use pacing::Centos7Mode;
 pub use toplevel::Toplevel;
 use x11rb::{
 	connection::{Connection as _, RequestConnection as _},
@@ -253,7 +252,7 @@ impl Conn {
 		] {
 			let _ = xcb.prefetch_extension_information(extension);
 		}
-		let present = (Centos7Mode::current() != Centos7Mode::Safe)
+		let present = CENTOS7_CORE
 			.then(|| xcb.query_extension(b"Present").ok())
 			.flatten();
 		let atoms = Atoms::new(xcb)
@@ -845,10 +844,9 @@ pub fn run(options: &WindowOptions, app: Box<dyn App>) -> ! {
 	// instance still starts; they wait for it.
 	let waker = Arc::clone(&shared.waker);
 	crate::instance::set_waker(move || waker.send(Message::SecondInstance));
-	let coalesce = Centos7Mode::current() != Centos7Mode::Safe;
 	loop {
 		let span = tracing::trace_span!("dispatch").entered();
-		let batch_end = coalesce.then(|| Instant::now() + Duration::from_millis(4));
+		let batch_end = CENTOS7_CORE.then(|| Instant::now() + Duration::from_millis(4));
 		while let Some(event) = x.next_event() {
 			x.handle(&shared, event);
 			// Keep input ordered, but don't let a busy X connection starve
