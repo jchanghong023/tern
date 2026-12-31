@@ -16,6 +16,8 @@ The first run needs network access for missing Ubuntu packages, build inputs and
 
 Changes to `mesa-no-present.patch` invalidate the cached Mesa build automatically. The embedded runtime records the patch digest in `provenance/mesa/mesa.provenance`.
 
+The CentOS build uses Rust's Release profile with Fat LTO and one codegen unit per crate. This can take more memory and time to build, but keeps the generic x86-64 target. Other Tern builds are unchanged.
+
 The recipe publishes **`dist/tern`** and prints its SHA-256. There is no archive or sidecar to copy. The package check audits both the launcher and Tern against the CentOS 7 sysroot with a GLIBC 2.17 ceiling; it is not a runtime compatibility check.
 
 ## Run and upgrade offline

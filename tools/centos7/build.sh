@@ -39,6 +39,14 @@ read -r digest _ < <(sha256sum < "$obj")
 compat=$CENTOS7_LINK_DIR/compat-$digest.o
 mv -f -- "$obj" "$compat"
 
+# Keep these overrides local to the bundle. Cargo's package-specific settings
+# take precedence over the release profile, including its wildcard for dependencies.
 TERN_CENTOS7_X11_CORE=1 cargo rustc --release --locked --config unstable.shared-object-storage=false \
+    --config 'profile.release.lto="fat"' \
+    --config profile.release.codegen-units=1 \
+    --config 'profile.release.package."*".codegen-units=1' \
+    --config profile.release.package.stencil-macros.codegen-units=1 \
+    --config profile.release.package.stencil-i18n-macros.codegen-units=1 \
+    --config profile.release.build-override.codegen-units=1 \
     -p tern --bin tern --target x86_64-unknown-linux-gnu -- \
     -L "native=$CENTOS7_LINK_DIR" -C "link-arg=$compat"
