@@ -28,7 +28,9 @@ use stencil_ui::{
 use tern_icons::Icon;
 
 use super::{Card, Cx};
-use crate::{layout::Rect, settings::DEFAULT_FONT, view::commands::Command, widgets::Builtin};
+use crate::{
+	layout::Rect, settings::DEFAULT_TERMINAL_FONT, view::commands::Command, widgets::Builtin,
+};
 
 /// The map's widest box (px): the card's width less its padding.
 const MAP_W: f32 = 272.0;
@@ -195,7 +197,7 @@ impl Card for SizeCard {
 						<div class="wgc-row wgc-size-steprow">
 							<span class="wgc-k">{tr!("widgets.cards_size.text_size")}</span>
 							<span class="wgc-size-step">
-								<button class="wgc-act wgc-size-reset" hidden={g.font == DEFAULT_FONT} title={Command::FontReset.title()}
+								<button class="wgc-act wgc-size-reset" hidden={g.font == DEFAULT_TERMINAL_FONT} title={Command::FontReset.title()}
 									aria-label={tr!("widgets.cards_size.reset_font_size")}
 									on:pointerdown={|doc, ev| keep_focus(doc, ev)}
 									on:click={|doc, ev| run(doc, ev, Command::FontReset)}><i:undo/></button>

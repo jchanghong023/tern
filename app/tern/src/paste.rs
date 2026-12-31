@@ -125,7 +125,7 @@ mod tests {
 	const RAW: Target = Target { at_prompt: false, bracketed: false };
 
 	fn kitty() -> PasteSettings {
-		PasteSettings::default()
+		PasteSettings { confirm: true, ..PasteSettings::default() }
 	}
 
 	#[test]

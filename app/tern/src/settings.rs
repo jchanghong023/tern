@@ -65,8 +65,13 @@ pub(crate) const CENTOS7_CORE: bool = option_env!("TERN_CENTOS7_X11_CORE").is_so
 /// sees; off, they type each key at once.
 pub const TERMINAL_IME: bool = !cfg!(target_os = "android");
 
-/// The default grid font size (px).
+/// The interface's design size and the independent file editor default (px).
 pub const DEFAULT_FONT: u16 = 13;
+
+/// The terminal size at startup and after Reset font size (px).
+pub const DEFAULT_TERMINAL_FONT: u16 = 16;
+/// The interface size at startup and after Reset font size (px).
+pub const DEFAULT_UI_FONT: u16 = 15;
 
 /// The default grid text weight.
 pub const DEFAULT_WEIGHT: u16 = 400;
@@ -509,10 +514,10 @@ pub struct Settings {
 	pub theme:                   ThemePref,
 	/// The theme ([`crate::themes::Theme::id`]) whose dark look the dark
 	/// appearance wears; `None` follows omp's own `theme.dark`.
-	pub theme_dark:              Option<String>,
+	pub theme_dark:              Option<String> = Some(String::from("obsidian")),
 	/// The theme whose light look the light appearance wears; `None`
 	/// follows omp's `theme.light`.
-	pub theme_light:             Option<String>,
+	pub theme_light:             Option<String> = Some(String::from("github")),
 	/// Color adjustments applied to the window after drawing its contents.
 	#[section]
 	pub color_adjustments:       ColorAdjustments,
@@ -611,7 +616,7 @@ pub struct Settings {
 	pub confirm_close:           ConfirmClose,
 	/// A session closes once it has no tabs or parked blocks left (Settings
 	/// › Sessions › Closing; [`crate::session::Session::close_empty_spaces`]).
-	pub close_empty_sessions:    bool = true,
+	pub close_empty_sessions:    bool,
 	/// Window chrome.
 	pub layout:                  Layout,
 	/// Tiles' tab switches slide on a carousel (`view/stage.rs` `Slide`);
@@ -620,12 +625,12 @@ pub struct Settings {
 	/// The terminal's font size (px, within [`FONT_RANGE`]; Settings ›
 	/// Appearance › Font): the grid, and the text drawn in its face beside
 	/// it (editors, diffs, notebooks, programs' native views).
-	pub font_size:               u16 = DEFAULT_FONT,
+	pub font_size:               u16 = DEFAULT_TERMINAL_FONT,
 	/// The interface's font size (px, within [`FONT_RANGE`]; Settings ›
 	/// Appearance › UI font): what the window's frame, blocks, sheets and
 	/// popups zoom by ([`Settings::ui_size`]). `None` follows
-	/// [`Settings::font_size`] until a size is set apart from it.
-	pub ui_font_size:            Option<u16>,
+	/// [`Settings::font_size`].
+	pub ui_font_size:            Option<u16> = Some(DEFAULT_UI_FONT),
 	/// The grid's font families as typed (Settings › Appearance › Font):
 	/// one name or a comma list, quotes optional; empty uses the built-in
 	/// faces, which always follow as the fallback
@@ -924,12 +929,11 @@ pub struct Settings {
 	pub surface_fold_work:       bool = true,
 	/// With [`Self::surface_fold_work`], a finished run of agent work reads
 	/// as its head and its tools' icons, its steps listed on a click; off,
-	/// it shows the lines of its last few steps. Off by default.
-	pub surface_fold_finished:   bool,
+	/// it shows the lines of its last few steps.
+	pub surface_fold_finished:   bool = true,
 	/// A thought in chat transcripts on surfaces reads as a "Thought for 5s"
-	/// row that opens into its steps; off, its steps show in full. Off by
-	/// default.
-	pub surface_fold_thinking:   bool,
+	/// row that opens into its steps; off, its steps show in full.
+	pub surface_fold_thinking:   bool = true,
 	/// Lines a folded thinking step shows before it is cut off
 	/// ([`THOUGHT_LINES_RANGE`]). 1 by default.
 	pub surface_thought_lines:   u8 = 1,
@@ -952,8 +956,8 @@ pub struct Settings {
 	/// palette's Show Agent Inspector). Seeds new windows; off by default.
 	pub agent_inspector:         bool,
 	/// omp's composer stays open while its pane is not the one being typed
-	/// in; off (the default), it folds to one row.
-	pub keep_composer_open:      bool,
+	/// in; off, it folds to one row.
+	pub keep_composer_open:      bool = true,
 	/// How omp's composer shows its draft: plain text or rendered Markdown.
 	pub composer_text:           ComposerText,
 	/// How chat transcripts on surfaces (omp's) read: Reader, Spine or
@@ -1076,7 +1080,7 @@ pub struct Settings {
 	/// (Preferences › General, the palette) installs a newer one. Each
 	/// machine keeps its own.
 	#[side(host | viewer)]
-	pub update_tools:            bool = true,
+	pub update_tools:            bool,
 	/// The first window after an update opens What's new, the release notes
 	/// since the version launched before (`crate::changelog`); off, it
 	/// doesn't, and the palette's What's new still shows them.
@@ -1753,11 +1757,10 @@ impl Settings {
 		self.ui_font_size = self.ui_font_size.map(|ui| ui.saturating_add_signed(by));
 	}
 
-	/// Both font sizes back to [`DEFAULT_FONT`], the interface following the
-	/// terminal's again (⌘0).
+	/// Restores the terminal and interface font sizes (⌘0).
 	pub const fn reset_font(&mut self) {
-		self.font_size = DEFAULT_FONT;
-		self.ui_font_size = None;
+		self.font_size = DEFAULT_TERMINAL_FONT;
+		self.ui_font_size = Some(DEFAULT_UI_FONT);
 	}
 
 	/// The heading style in effect: the user's pick, else the chat style's.
@@ -1998,9 +2001,9 @@ impl Settings {
 			self.surface_fold_work = fold;
 		}
 		if !values.contains_key("surface_fold_thinking")
-			&& values.get("expand_thoughts") == Some(&Value::Bool(false))
+			&& let Some(&Value::Bool(expand)) = values.get("expand_thoughts")
 		{
-			self.surface_fold_thinking = true;
+			self.surface_fold_thinking = !expand;
 		}
 		if !values.contains_key("ripples") && values.get("bell_ripple") == Some(&Value::Bool(true)) {
 			self.ripples = Ripples::Full;
@@ -2245,17 +2248,25 @@ fn keep_unread(
 				}
 			},
 			value => {
+				// Keep a pane's answer while this window is still waiting.
+				// Pending auto_acp is null; pending feedback_mcp is absent.
+				if path == ["agents"] && value.is_boolean() {
+					let pending = match key.as_str() {
+						"auto_acp" => changes.get(&key) == Some(&Value::Null),
+						"feedback_mcp" => !changes.contains_key(&key),
+						_ => false,
+					};
+					if pending {
+						changes.insert(key, value);
+						continue;
+					}
+				}
 				if changes.contains_key(&key) {
 					continue;
 				}
 				let read = serde_json::from_value::<Settings>(nest(path, &key, value.clone()));
-				// A once-answered question ([`ANSWERED_ELSEWHERE`]) keeps
-				// the file's answer even where these settings read it as
-				// theirs.
-				if !matches!(read, Ok(read) if read != *base)
-					|| ANSWERED_ELSEWHERE.contains(&dotted(path, &key).as_str())
-				{
-					changes.insert(key.clone(), value);
+				if !matches!(read, Ok(read) if read != *base) {
+					changes.insert(key, value);
 				}
 			},
 		}
@@ -2276,12 +2287,6 @@ const RETIRED: &[&str] = &[
 	"chat_thinking",
 	"bell_ripple",
 ];
-
-/// Preferences a process answers once and every other keeps: a save that has
-/// not answered the first-run agent-CLI question leaves the file's answer
-/// alone, whichever window or pane wrote it (`agents.auto_acp`, and
-/// `agents.feedback_mcp`, which the same alert offers).
-const ANSWERED_ELSEWHERE: &[&str] = &["agents.auto_acp", "agents.feedback_mcp"];
 
 /// `changes` ([`Settings::changes`]) with what the file's previous `old`
 /// text holds that the settings did not read ([`keep_unread`]).
@@ -2474,13 +2479,21 @@ fn local_storage() -> Option<web_sys::Storage> {
 /// A pane's first-run answers as saved ([`Settings::saved_acp_answers`]):
 /// the settings sheet shows them while its window has not answered itself.
 #[cfg(desktop)]
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(default)]
 pub(crate) struct AcpAnswers {
 	/// [`AgentSettings::auto_acp`](agents::AgentSettings::auto_acp).
 	pub auto_acp:     Option<bool>,
 	/// [`AgentSettings::feedback_mcp`](agents::AgentSettings::feedback_mcp).
 	pub feedback_mcp: Option<bool>,
+}
+
+#[cfg(desktop)]
+impl Default for AcpAnswers {
+	fn default() -> Self {
+		let agents = agents::AgentSettings::default();
+		Self { auto_acp: agents.auto_acp, feedback_mcp: agents.feedback_mcp }
+	}
 }
 
 /// The fields `T` reads of the saved `settings.json`, or `T`'s defaults

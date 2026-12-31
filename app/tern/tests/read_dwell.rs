@@ -74,6 +74,7 @@ fn a_folded_composer_keeps_success_but_dismisses_failure_after_focus_dwell() {
 	session
 		.open("composer-dwell", dir.path().to_path_buf(), viewport, false, "")
 		.expect("tern boots");
+	session.app().session.settings.keep_composer_open = false;
 	let folded = |session: &mut Session<Tern>, state| {
 		let ui = &session.app().ui;
 		let captions = ui

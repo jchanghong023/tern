@@ -448,7 +448,9 @@ fn full_width_chat_bars_clear_the_home_indicator_and_keyboard_on_phones() {
 	for (style, size) in [("Spine", 13), ("Console", 13), ("Console", 10)] {
 		let dir = tempfile::tempdir().expect("shots");
 		let mut session = phone(&dir);
+		session.app().session.settings.keep_composer_open = false;
 		run(&mut session, "home-indicator 34");
+		run(&mut session, "pane-headers never");
 		run(&mut session, &format!("ui-font-size {size}"));
 		run(&mut session, &format!(r#"palette "Chat style: {style}""#));
 		run(&mut session, "key Enter");

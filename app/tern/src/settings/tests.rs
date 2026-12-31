@@ -198,7 +198,7 @@ fn right_click_defaults_to_paste_and_round_trips_context_menu() {
 
 #[test]
 fn font_keys_move_both_sizes_and_keep_their_gap() {
-	let mut s = Settings::default();
+	let mut s = Settings { font_size: 14, ui_font_size: None, ..Settings::default() };
 	s.zoom_font(16);
 	assert_eq!((s.font_size, s.ui_size()), (16, 16), "the interface follows until set apart");
 	s.set_font_size(18);
@@ -208,17 +208,18 @@ fn font_keys_move_both_sizes_and_keep_their_gap() {
 	s.zoom_font(0);
 	assert_eq!((s.font_size, s.ui_size()), (FONT_RANGE.0 + 2, FONT_RANGE.0), "and the start");
 	s.reset_font();
-	assert_eq!((s.font_size, s.ui_font_size), (DEFAULT_FONT, None));
+	let defaults = Settings::default();
+	assert_eq!((s.font_size, s.ui_font_size), (defaults.font_size, defaults.ui_font_size));
 }
 
 #[test]
 fn an_interface_size_set_apart_survives_a_reload() {
-	// Even at the default: were it left out, it would follow the Font
-	// size again.
-	let settings =
-		Settings { font_size: 16, ui_font_size: Some(DEFAULT_FONT), ..Settings::default() };
-	let saved = settings.changes().expect("json").to_string();
-	assert_eq!(Settings::parse(saved.as_bytes()).ui_size(), DEFAULT_FONT);
+	let mut settings = Settings { font_size: 20, ..Settings::default() };
+	for ui in [None, Some(14), Some(DEFAULT_UI_FONT)] {
+		settings.ui_font_size = ui;
+		let saved = settings.changes().expect("json").to_string();
+		assert_eq!(Settings::parse(saved.as_bytes()).ui_size(), settings.ui_size());
+	}
 }
 
 /// [`Settings::changes`] leaves out a section's fields at their defaults,
@@ -296,9 +297,10 @@ fn load_drops_invalid_built_in_blank_and_duplicate_custom_agents() {
 fn round_trips_defaults_missing_keys_and_clamps_the_font() {
 	let dir = std::env::temp_dir().join(format!("tern-settings-{}", std::process::id()));
 	let settings = Settings {
-		theme: ThemePref::Dark,
+		theme: ThemePref::System,
+		theme_dark: None,
 		theme_light: Some(String::from("nord")),
-		layout: Layout::Rail,
+		layout: Layout::Tiles,
 		font_size: 15,
 		widgets: crate::widgets::classic(),
 		overscroll: false,
@@ -354,7 +356,7 @@ fn round_trips_defaults_missing_keys_and_clamps_the_font() {
 	assert_eq!(actions("ctrl+b"), Some([].as_slice()));
 	assert_eq!(loaded.font_size, FONT_RANGE.1);
 	assert_eq!(loaded.frames_queued, 1);
-	assert_eq!(loaded.theme, ThemePref::System);
+	assert_eq!(loaded.theme, Settings::default().theme);
 	assert_eq!(loaded.keymap, KeymapPreset::Tern);
 	assert_eq!(loaded.prompt(), Some(PromptStyle::Imported));
 	let parts = &loaded.prompt_parts;
@@ -405,7 +407,7 @@ fn an_unreadable_value_defaults_alone_and_saves_keep_what_did_not_read() {
 	assert!(!loaded.widgets.is_empty() && !loaded.surface_wrap);
 	assert_eq!(loaded.font_size, 15);
 	assert_eq!((loaded.cursor.smooth_blink, loaded.cursor.glide), (true, 0));
-	loaded.font_size = 16;
+	loaded.font_size = 18;
 	loaded.widgets.clear();
 	write(&dir, loaded.changes().expect("json")).expect("save");
 	let saved: Value =
@@ -416,7 +418,7 @@ fn an_unreadable_value_defaults_alone_and_saves_keep_what_did_not_read() {
 		serde_json::json!({
 			"tabs": "vertical",
 			"surface_wrap": false,
-			"font_size": 16,
+			"font_size": 18,
 			"from_a_newer_tern": {"x": 1},
 			"cursor": {"glide": "fast", "smooth_blink": true},
 		})
@@ -433,7 +435,7 @@ fn removed_layout_names_and_null_widgets_load_leniently() {
 	for name in ["Edge", "Strip", "bogus"] {
 		let loaded: Settings =
 			serde_json::from_str(&format!(r#"{{"layout":"{name}"}}"#)).expect("parse");
-		assert_eq!(loaded.layout, Layout::Tiles, "{name}");
+		assert_eq!(loaded.layout, Layout::default(), "{name}");
 	}
 	let loaded: Settings = serde_json::from_str(r#"{"layout":"Studio"}"#).expect("parse");
 	assert_eq!(loaded.layout, Layout::Studio);
@@ -638,14 +640,28 @@ fn a_first_run_answer_survives_a_save_that_has_not_answered() {
 	// no answer of its own to save.
 	loaded.agents.auto_acp = None;
 	loaded.agents.feedback_mcp = None;
-	loaded.font_size = 16;
+	loaded.font_size = 18;
 	write(&dir, loaded.changes().expect("json")).expect("save");
 	let saved: Value =
 		serde_json::from_slice(&std::fs::read(dir.join(FILE)).expect("read")).expect("json");
 	let _ = std::fs::remove_dir_all(&dir);
 	assert_eq!(saved["agents"]["auto_acp"], serde_json::json!(true));
 	assert_eq!(saved["agents"]["feedback_mcp"], serde_json::json!(true));
-	assert_eq!(saved["font_size"], serde_json::json!(16));
+	assert_eq!(saved["font_size"], serde_json::json!(18));
+}
+
+#[test]
+fn switching_agent_chats_on_and_back_off_survives_restart() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut settings = Settings::load_from(dir.path());
+	assert!(acp_var(&settings.agents).1.is_empty());
+	for enabled in [true, false] {
+		settings.agents.auto_acp = Some(enabled);
+		write(dir.path(), settings.changes().unwrap()).unwrap();
+		settings = Settings::load_from(dir.path());
+		assert_eq!(settings.agents.opens_chats(), enabled);
+		assert_eq!(!acp_var(&settings.agents).1.is_empty(), enabled);
+	}
 }
 
 #[test]
@@ -653,7 +669,6 @@ fn old_fold_switches_carry_over_to_the_fold_switches() {
 	let dir = std::env::temp_dir().join(format!("tern-settings-chat-{}", std::process::id()));
 	std::fs::create_dir_all(&dir).expect("dir");
 	let cases: &[(&str, bool, bool)] = &[
-		("{}", true, false),
 		(r#"{"surface_fold": true, "expand_thoughts": false}"#, true, true),
 		(r#"{"surface_fold": false, "expand_thoughts": true}"#, false, false),
 		(

@@ -680,14 +680,6 @@ mod tests {
 	}
 
 	#[test]
-	fn defaults_post_waiting_but_not_finished_turns() {
-		let defaults = AgentSettings::default();
-		assert!(posts(Alert::Waiting, false, &defaults));
-		assert!(!posts(Alert::Finished, false, &defaults));
-		assert!(!posts(Alert::Failed, false, &defaults));
-	}
-
-	#[test]
 	fn bells_commands_and_exits_never_post() {
 		let all = agents(true, true);
 		for alert in [Alert::Bell, Alert::Done(0), Alert::Done(1), Alert::Exited(130)] {
@@ -812,7 +804,7 @@ mod tests {
 	#[cfg(native)]
 	#[test]
 	fn a_phone_asks_ahead_once_a_remote_host_is_connected_with_needs_attention_on() {
-		let mut s = session(AgentSettings::default());
+		let mut s = session(agents(true, false));
 		assert!(!asks_ahead(&s.settings.agents, s.hosts()), "this machine alone");
 		let host = s.stage_host("me@devbox").expect("a host");
 		assert!(!asks_ahead(&s.settings.agents, s.hosts()), "still connecting");
@@ -858,11 +850,11 @@ mod tests {
 
 	#[test]
 	fn a_finished_turn_posts_only_once_asked_for() {
-		let mut s = session(AgentSettings::default());
+		let mut s = session(agents(true, false));
 		let pane = s.focus_id().expect("a pane");
 		let from = s.inbox.next();
 		s.record(pane, Alert::Finished, String::from("Refactored the parser"));
-		assert!(due(&s, from, false, &[], &mut HashMap::new()).is_empty(), "off by default");
+		assert!(due(&s, from, false, &[], &mut HashMap::new()).is_empty(), "turned off");
 		s.settings.agents.notify_turn_finished = true;
 		let posted = due(&s, from, false, &[], &mut HashMap::new());
 		assert_eq!(posted.len(), 1);

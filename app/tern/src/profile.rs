@@ -3,7 +3,7 @@
 //!
 //! | Profile | Tern |
 //! |---|---|
-//! | `font-family = "SF Mono"`, `font-size = 13` | [`FONT_FAMILY`] after the Font setting ([`font_family`]), [`crate::settings::DEFAULT_FONT`] |
+//! | `font-family = "SF Mono"`, `font-size = 16` | [`FONT_FAMILY`] after the Font setting ([`font_family`]), [`crate::settings::DEFAULT_TERMINAL_FONT`] |
 //! | `font-family-bold`, `font-family-italic`, `font-family-bold-italic` (unset) | the Bold, Italic and Bold italic font settings ([`FontStyle`]), empty by default |
 //! | `font-feature = +calt, +liga` | on by default in the text stack |
 //! | `window-padding-x/y = 10` | the Padding setting ([`crate::settings::Settings::padding_x`], [`crate::settings::Settings::padding_y`]), [`crate::settings::DEFAULT_PADDING`] by default |

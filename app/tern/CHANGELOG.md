@@ -30,6 +30,15 @@ versions (`src/changelog.rs`).
 - F12 reaches terminal programs on CentOS; Ctrl+Shift+F12 opens Tern's developer tools and F12 still inspects browser pages
 - Interactive tcsh sessions support word editing, history search, current directory tracking and command status without changing startup files
 
+### Changed
+
+- Tern defaults to the dark Obsidian theme, Rail layout, larger text and visible pane headers; your saved choices still take precedence
+- Pasting multiple lines or control characters no longer asks for confirmation by default; you can turn confirmation back on in Settings
+- Agent commands keep their own interface by default; turn on ACP chats in Settings › Agents to open them in Tern
+- Chats fold finished work and thinking, keep the composer open and notify you about completed turns by default
+- Empty sessions stay open and managed tools update only on request by default
+- Git shows commit authors and side-by-side diffs by default, and notebooks show line numbers and wrap code
+
 ### Fixed
 
 - Files: opening a file from a slow folder no longer freezes the window, and late results no longer replace newer selections

@@ -25,11 +25,9 @@ const BUILT_IN: &[&str] = &["claude", "codex", "copilot", "agy", "vibe"];
 pub struct AgentSettings {
 	/// Typing an agent CLI (`claude`, `codex`, …) in a Tern shell opens it
 	/// as an ACP chat in Tern instead of the agent's own interface. `None`
-	/// until the user answers: the first agent CLI typed in a pane asks once
-	/// and the answer stands (a shell started before it still wraps the
-	/// CLIs, `TERN_ACP`). `Some(false)` runs one untouched.
+	/// asks once on the first such command; `Some(false)` runs it untouched.
 	#[side(host)]
-	pub auto_acp:               Option<bool>,
+	pub auto_acp:               Option<bool> = Some(false),
 	/// Built-in agent ids that keep their own interface when typed.
 	#[side(host)]
 	pub keep_tui:               Vec<String>,
@@ -75,10 +73,10 @@ pub struct AgentSettings {
 	/// window over that tab with the keys until it no longer waits; Esc
 	/// leaves it in the needs-attention inbox for later, and several stack
 	/// (`view::summon`).
-	pub summon_needs_attention: bool,
+	pub summon_needs_attention: bool = true,
 	/// While Tern is not the active app, a program in a pane saying its
 	/// turn ended (OSC 7501 `done` or `error`) posts a system notification.
-	pub notify_turn_finished:   bool,
+	pub notify_turn_finished:   bool = true,
 	/// On macOS, badge the Dock icon with the number of panes with unread
 	/// agent activity, whether or not system notifications are enabled.
 	pub dock_badge:             bool,
@@ -596,7 +594,6 @@ mod tests {
 		assert!(empty.whats_new);
 		assert!(empty.own_tools.is_empty());
 		assert!(empty.notify_needs_attention);
-		assert!(!empty.notify_turn_finished);
 		assert!(!empty.sound_in_front);
 		assert!(empty.live_activity);
 		assert_eq!(empty, AgentSettings::default());

@@ -69,11 +69,10 @@ pub struct NotebookSettings {
 	pub autosave_secs:         u32 = 120,
 	/// Record `metadata.execution` timestamps in cells (default off).
 	pub record_timing:         bool,
-	/// Code cells show line numbers (default off).
-	pub line_numbers:          bool,
-	/// Code cells wrap long lines (default off; markdown cells always
-	/// wrap).
-	pub wrap_code:             bool,
+	/// Code cells show line numbers.
+	pub line_numbers:          bool = true,
+	/// Code cells wrap long lines (markdown cells always wrap).
+	pub wrap_code:             bool = true,
 	/// Completions pop up while typing, not only on Tab (default off).
 	pub complete_while_typing: bool,
 	/// Outputs longer than this many lines scroll (default 100; 0: never),

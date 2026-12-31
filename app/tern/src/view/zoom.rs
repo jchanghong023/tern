@@ -1,8 +1,8 @@
 //! The interface's font size beyond the grid, and pinching both sizes.
 //!
 //! The whole window follows the interface's font size
-//! ([`crate::settings::Settings::ui_size`]: the terminal's unless set apart
-//! in Settings › Appearance): the frame (tab bar, tab column, status line;
+//! ([`crate::settings::Settings::ui_size`], set in Settings › Appearance):
+//! the frame (tab bar, tab column, status line;
 //! the traffic lights are re-centered in the zoomed bar,
 //! `tabbar::titlebar_height`), every block's views and bars (SQLite's own
 //! point sizes too: they are sizes at the default font), the settings

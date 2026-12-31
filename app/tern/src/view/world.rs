@@ -1839,9 +1839,8 @@ pub const WEB_VIEWS: stencil_window::WebViewPolicy = stencil_window::WebViewPoli
 
 /// Opens Tern with one tab in `--dir DIR` or the first positional.
 ///
-/// The directory defaults to the current one. Headless: default settings
-/// (never saved), the system appearance (driven by the `appearance`
-/// command); `app/tern/goldens` holds one scenario per screen. Other
+/// Headless: the current directory and default settings (never saved);
+/// `app/tern/goldens` holds one scenario per screen. Other
 /// flags (launch services' `-psn_…`) are ignored. The native boot of Tern's
 /// `#[app]` ([`super::app::boot`]).
 ///
@@ -1865,8 +1864,6 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	}
 	let launch = Launch::parse(args, Path::new(""))?;
 	let settings = if headless {
-		// Goldens are written against the default layout (tiles) and pick
-		// others with `layout`.
 		Settings::default()
 	} else {
 		Settings::load()

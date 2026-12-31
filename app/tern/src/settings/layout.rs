@@ -29,14 +29,14 @@ pub struct Gaps {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Grammar)]
 pub enum Layout {
 	/// Arc: two-line tabs down the left edge on the glass, no top bar.
+	#[default]
 	#[op("rail")]
 	Rail,
 	/// Zen: the terminal fills the window; a glass pill holds the tabs and
 	/// fades while you type.
 	#[op("float")]
 	Float,
-	/// Tiling: every pane its own card on the glass: the default.
-	#[default]
+	/// Tiling: every pane its own card on the glass.
 	#[op("tiles")]
 	Tiles,
 	/// Studio: tabs as pills inside a 38px titlebar, every pane
@@ -115,15 +115,15 @@ impl<'de> Deserialize<'de> for Layout {
 /// (`pane-headers never|split|always`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Grammar)]
 pub enum PaneHeaders {
-	/// Never, the default: the tab names what runs, the veil marks the
-	/// unfocused pane, and a split pane is dragged by its grip.
-	#[default]
+	/// Never: the tab names what runs, the veil marks the unfocused pane,
+	/// and a split pane is dragged by its grip.
 	#[op("never")]
 	Never,
 	/// Once a tab is split.
 	#[op("split")]
 	Split,
 	/// On every pane, lone ones too.
+	#[default]
 	#[op("always")]
 	Always,
 }

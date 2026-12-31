@@ -92,7 +92,7 @@ pub struct GitSettings {
 
 	// Graph columns.
 	/// Graph author column (name and avatar).
-	pub show_commit_author: bool,
+	pub show_commit_author: bool = true,
 	/// Graph date column.
 	pub show_commit_date:   bool = true,
 	/// Graph SHA column.
@@ -115,7 +115,7 @@ pub struct GitSettings {
 	/// Commit inspector width, px.
 	pub inspector_width:      f32 = 360.0,
 	/// Side-by-side diff (else unified).
-	pub diff_split:           bool,
+	pub diff_split:           bool = true,
 	/// Show the whole file instead of the diff hunks.
 	pub diff_file_view:       bool,
 	/// Wrap long diff lines instead of scrolling them sideways.
@@ -223,7 +223,8 @@ mod tests {
 			sign_commits_by_default: true,
 			encoding: Encoding::Latin1,
 			graph_column_width: Some(96.0),
-			diff_split: true,
+			show_commit_author: false,
+			diff_split: false,
 			diff_wrap: true,
 			diff_whitespace: Whitespace::IgnoreFormatting,
 			ai_model: String::from("local-model"),

@@ -1014,6 +1014,7 @@ mod tests {
 		app.session.settings.push_gateway = Some(String::from("http://push.example.org"));
 		assert!(matches!(status(&app), Status::Unavailable(_)), "a gateway that cannot be used");
 		app.session.settings.agents.notify_needs_attention = false;
+		app.session.settings.agents.notify_turn_finished = false;
 		assert_eq!(status(&app), Status::Off, "both settings off");
 		app.session.settings.agents.notify_turn_finished = true;
 		app.session.settings.push_gateway = None;
@@ -1142,6 +1143,7 @@ mod tests {
 			.map(|pane| pane.id)
 			.expect("a pane on the host");
 		s.settings.agents.notify_needs_attention = false;
+		s.settings.agents.notify_turn_finished = false;
 		run(&mut s, remote, true);
 		assert!(!asks(&s), "a host, but both settings off: nothing would notify");
 		s.settings.agents.notify_needs_attention = true;
